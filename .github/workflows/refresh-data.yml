@@ -1,0 +1,24 @@
+name: Refresh baseball data
+on:
+  schedule:
+    - cron: "17 */6 * * *"
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  refresh:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install requests pandas lxml
+      - run: python scripts/build_data.py
+      - name: Commit snapshot
+        run: |
+          git config user.name "diamond-passport-bot"
+          git config user.email "actions@users.noreply.github.com"
+          git add data/snapshot.js
+          git diff --cached --quiet || git commit -m "Refresh data snapshot"
+          git push

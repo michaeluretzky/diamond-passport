@@ -1,0 +1,245 @@
+#!/usr/bin/env python3
+"""Build data/snapshot.js for Diamond Passport.
+Sources: MLB Stats API (LMB + winter leagues), npb.jp (NPB, English),
+eng.koreabaseball.com (KBO, English), Google News RSS (news)."""
+import io, json, re, sys, time, datetime as dt
+import xml.etree.ElementTree as ET
+import requests, pandas as pd
+
+H = {"User-Agent": "Mozilla/5.0 (DiamondPassport data builder)"}
+S = "https://statsapi.mlb.com/api/v1"
+SEASON = 2026
+OUT = {"generatedAt": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"), "season": SEASON}
+ERR = []
+
+def get(url, **kw):
+    for i in range(3):
+        try:
+            r = requests.get(url, headers=H, timeout=30, **kw)
+            r.raise_for_status()
+            return r
+        except Exception as e:
+            if i == 2: raise
+            time.sleep(2)
+
+def tables(url):
+    r = get(url); r.encoding = "utf-8"
+    return pd.read_html(io.StringIO(r.text)), r.text
+
+def clean(v):
+    if v is None: return None
+    if isinstance(v, float):
+        if v != v: return None
+        return int(v) if v.is_integer() else round(v, 3)
+    return v
+
+def recs(df):
+    return [{str(k): clean(v) for k, v in row.items()} for row in df.to_dict("records")]
+
+def flip(name):  # "Abe, Shota" -> "Shota Abe"
+    name = name.strip().lstrip("*+")
+    if "," in name:
+        a, b = [x.strip() for x in name.split(",", 1)]
+        return f"{b} {a}"
+    return name
+
+def safe(label, fn):
+    try:
+        return fn()
+    except Exception as e:
+        ERR.append(f"{label}: {e}")
+        print("WARN", label, e, file=sys.stderr)
+        return None
+
+# ---------------- NPB ----------------
+NPB_TEAMS = {
+ "b": ("ORIX Buffaloes", "P"), "h": ("Fukuoka SoftBank Hawks", "P"), "l": ("Saitama Seibu Lions", "P"),
+ "f": ("Hokkaido Nippon-Ham Fighters", "P"), "m": ("Chiba Lotte Marines", "P"), "e": ("Tohoku Rakuten Golden Eagles", "P"),
+ "t": ("Hanshin Tigers", "C"), "g": ("Yomiuri Giants", "C"), "db": ("YOKOHAMA DeNA BAYSTARS", "C"),
+ "c": ("Hiroshima Toyo Carp", "C"), "s": ("Tokyo Yakult Swallows", "C"), "d": ("Chunichi Dragons", "C"),
+}
+
+def npb_standings(code):
+    ts, _ = tables(f"https://npb.jp/bis/eng/{SEASON}/stats/std_{code}.html")
+    df = ts[0].iloc[:, :8]
+    df.columns = ["team", "g", "w", "l", "t", "pct", "gb", "home"][: len(df.columns)]
+    return recs(df)
+
+def npb_roster(code):
+    r = get(f"https://npb.jp/bis/eng/teams/rst_{code}.html"); r.encoding = "utf-8"
+    html = r.text
+    links = {}
+    for href, nm in re.findall(r'href="(/bis/eng/players/\d+\.html)"[^>]*>([^<]+)<', html):
+        links[nm.strip()] = "https://npb.jp" + href
+    ts = pd.read_html(io.StringIO(html))
+    out = []
+    for ti, t in enumerate(ts[1:]):
+        group = None
+        for row in t.values.tolist():
+            row = [clean(x) for x in row]
+            if str(row[0]) == "No.":
+                group = str(row[1]).title(); continue
+            if group is None:
+                group = "Manager"
+            nm = str(row[1])
+            if not nm or nm == "None": continue
+            out.append({"no": str(row[0]) if row[0] is not None else "", "name": flip(nm), "raw": nm,
+                        "group": group, "born": row[2], "ht": row[3] if len(row) > 3 else None,
+                        "wt": row[4] if len(row) > 4 else None, "throws": row[5] if len(row) > 5 else None,
+                        "bats": row[6] if len(row) > 6 else None, "developmental": ti > 0,
+                        "url": links.get(nm)})
+    return out
+
+def npb_stats(code, kind):
+    ts, _ = tables(f"https://npb.jp/bis/eng/{SEASON}/stats/id{kind}1_{code}.html")
+    rows = recs(ts[0])
+    key = "Player" if kind == "b" else "Pitcher"
+    for r in rows:
+        raw = str(r.pop(key, ""))
+        r["hand"] = "L" if raw.startswith("*") else ("S" if raw.startswith("+") else "R")
+        r["raw"] = raw.lstrip("*+").strip()
+        r["name"] = flip(raw)
+    return rows
+
+npb = {"standings": {}, "teams": {}}
+npb["standings"]["pacific"] = safe("npb pacific", lambda: npb_standings("p"))
+npb["standings"]["central"] = safe("npb central", lambda: npb_standings("c"))
+for code, (name, lg) in NPB_TEAMS.items():
+    npb["teams"][code] = {"name": name, "league": lg,
+        "roster": safe(f"npb roster {code}", lambda: npb_roster(code)) or [],
+        "batting": safe(f"npb bat {code}", lambda: npb_stats(code, "b")) or [],
+        "pitching": safe(f"npb pit {code}", lambda: npb_stats(code, "p")) or []}
+OUT["npb"] = npb
+
+# ---------------- KBO ----------------
+KBO_TEAMS = {"SS": "SAMSUNG", "KT": "KT", "HT": "KIA", "LG": "LG", "OB": "DOOSAN", "SK": "SSG",
+             "LT": "LOTTE", "NC": "NC", "HH": "HANWHA", "WO": "KIWOOM"}
+KBO_BASE = "https://eng.koreabaseball.com"
+
+def kbo_table(url, kind):
+    r = get(url); html = r.text
+    links = {nm.strip(): KBO_BASE + href for href, nm in re.findall(r'href="([^"]*pcode=\d+)"[^>]*>([^<]+)<', html)}
+    df = pd.read_html(io.StringIO(html))[0]
+    df.columns = [str(c).replace("▼", "").strip() for c in df.columns]
+    rows = recs(df)
+    for x in rows:
+        x["url"] = links.get(str(x.get("PLAYER", "")).strip())
+        m = re.search(r"pcode=(\d+)", x["url"] or "")
+        x["pcode"] = m.group(1) if m else None
+    return rows
+
+def kbo_standings():
+    r = get(KBO_BASE + "/Standings/TeamStandings.aspx")
+    ts = pd.read_html(io.StringIO(r.text))
+    st = recs(ts[0]); stats = recs(ts[1]) if len(ts) > 1 else []
+    for t in st: t.pop("RK", None)
+    st.sort(key=lambda t: (-(t["PCT"] or 0)))
+    lead = st[0]
+    for i, t in enumerate(st):
+        t["RK"] = i + 1
+        t["GB"] = round(((lead["W"] - t["W"]) + (t["L"] - lead["L"])) / 2, 1)
+    for t in stats: t.pop("RK", None)
+    return {"table": st, "teamStats": stats}
+
+kbo = {"teams": {}}
+kbo.update(safe("kbo standings", kbo_standings) or {})
+for code, name in KBO_TEAMS.items():
+    kbo["teams"][code] = {"name": name,
+        "batting": safe(f"kbo bat {code}", lambda: kbo_table(f"{KBO_BASE}/Stats/BattingByTeams.aspx?codeTeam={code}", "b")) or [],
+        "pitching": safe(f"kbo pit {code}", lambda: kbo_table(f"{KBO_BASE}/Stats/PitchingByTeams.aspx?codeTeam={code}", "p")) or []}
+kbo["battingLeaders"] = safe("kbo bat leaders", lambda: kbo_table(KBO_BASE + "/Stats/BattingLeaders.aspx", "b")) or []
+kbo["pitchingLeaders"] = safe("kbo pit leaders", lambda: kbo_table(KBO_BASE + "/Stats/PitchingLeaders.aspx", "p")) or []
+OUT["kbo"] = kbo
+
+# ---------------- LMB (MLB Stats API) ----------------
+def lmb():
+    st = get(f"{S}/standings?leagueId=125&season={SEASON}&standingsTypes=regularSeason&hydrate=team").json()
+    divisions = []
+    ids = []
+    for rec in st["records"]:
+        rows = []
+        for t in rec["teamRecords"]:
+            ids.append(t["team"]["id"])
+            rows.append({"id": t["team"]["id"], "name": t["team"]["name"], "short": t["team"].get("teamName"),
+                         "w": t["wins"], "l": t["losses"], "pct": t["winningPercentage"], "gb": t["gamesBack"],
+                         "streak": t.get("streak", {}).get("streakCode"), "rs": t.get("runsScored"), "ra": t.get("runsAllowed")})
+        divisions.append({"id": rec["division"]["id"], "name": "Norte" if rec["division"]["id"] == 222 else "Sur", "teams": rows})
+    teams = {}
+    for g in ("hitting", "pitching"):
+        d = get(f"{S}/stats?stats=season&group={g}&sportId=23&season={SEASON}&playerPool=ALL&limit=4000").json()
+        for sp in d["stats"][0]["splits"]:
+            tid = sp.get("team", {}).get("id")
+            if tid not in ids: continue
+            s = sp["stat"]
+            row = {"id": sp["player"]["id"], "name": sp["player"]["fullName"], "pos": (sp.get("position") or {}).get("abbreviation"), "team": tid}
+            keep = (["gamesPlayed","plateAppearances","atBats","runs","hits","doubles","triples","homeRuns","rbi","baseOnBalls","strikeOuts","stolenBases","avg","obp","slg","ops"]
+                    if g == "hitting" else
+                    ["gamesPlayed","gamesStarted","wins","losses","saves","holds","inningsPitched","hits","earnedRuns","baseOnBalls","strikeOuts","homeRuns","era","whip"])
+            row.update({k: s.get(k) for k in keep})
+            teams.setdefault(str(tid), {"hitting": [], "pitching": []})[g].append(row)
+    return {"divisions": divisions, "stats": teams}
+OUT["lmb"] = safe("lmb", lmb) or {}
+
+def sultanes_winter():
+    r = get(f"{S}/teams/562/roster?season={SEASON}&rosterType=fullSeason").json()["roster"]
+    out = []
+    for p in r:
+        pid = p["person"]["id"]
+        try:
+            pp = get(f"{S}/people/{pid}?hydrate=currentTeam").json()["people"][0]
+        except Exception:
+            continue
+        ct = pp.get("currentTeam") or {}
+        if ct.get("id") and ct["id"] != 562:
+            out.append({"id": pid, "name": pp["fullName"], "pos": p["position"]["abbreviation"], "teamId": ct["id"], "team": ct.get("name")})
+    return out
+OUT["sultanesWinter"] = safe("sultanes winter", sultanes_winter) or []
+
+# ---------------- News (Google News RSS) ----------------
+FEEDS = {
+ "sultanes": [("Sultanes de Monterrey", "es-419", "MX", "MX:es-419"), ("Monterrey Sultanes", "en-US", "US", "US:en")],
+ "buffaloes": [("Orix Buffaloes", "en-US", "US", "US:en")],
+ "lions": [("Samsung Lions", "en-US", "US", "US:en")],
+ "lmb": [("Liga Mexicana de Beisbol LMB", "es-419", "MX", "MX:es-419"), ("Mexican League baseball LMB", "en-US", "US", "US:en")],
+ "npb": [("NPB baseball", "en-US", "US", "US:en")],
+ "kbo": [("KBO baseball", "en-US", "US", "US:en")],
+ "winter": [("Liga Mexicana del Pacifico beisbol", "es-419", "MX", "MX:es-419")],
+}
+def gnews_url(q, hl, gl, ceid):
+    from urllib.parse import quote_plus
+    return f"https://news.google.com/rss/search?q={quote_plus(q)}+when:30d&hl={hl}&gl={gl}&ceid={ceid}"
+
+def news():
+    out = {}
+    for key, feeds in FEEDS.items():
+        items = []
+        for q, hl, gl, ceid in feeds:
+            try:
+                root = ET.fromstring(get(gnews_url(q, hl, gl, ceid)).content)
+            except Exception as e:
+                ERR.append(f"news {key}: {e}"); continue
+            for it in root.iter("item"):
+                title = it.findtext("title") or ""
+                src = it.find("source")
+                source = src.text if src is not None else ""
+                if source and title.endswith(" - " + source): title = title[: -len(source) - 3]
+                try:
+                    ts = dt.datetime.strptime(it.findtext("pubDate"), "%a, %d %b %Y %H:%M:%S %Z").replace(tzinfo=dt.timezone.utc).isoformat()
+                except Exception:
+                    ts = None
+                items.append({"title": title, "link": it.findtext("link"), "source": source, "date": ts, "lang": hl[:2]})
+        seen, uniq = set(), []
+        for i in sorted(items, key=lambda x: x["date"] or "", reverse=True):
+            k = re.sub(r"\W+", "", i["title"].lower())[:60]
+            if k in seen: continue
+            seen.add(k); uniq.append(i)
+        out[key] = uniq[:40]
+    return out
+OUT["news"] = news()
+OUT["feeds"] = {k: [gnews_url(*f) for f in v] for k, v in FEEDS.items()}
+OUT["errors"] = ERR
+
+js = "window.SNAPSHOT = " + json.dumps(OUT, ensure_ascii=False, separators=(",", ":")) + ";\n"
+open("data/snapshot.js", "w", encoding="utf-8").write(js)
+print("wrote data/snapshot.js", len(js) // 1024, "KB; errors:", len(ERR))
+for e in ERR: print(" -", e)
