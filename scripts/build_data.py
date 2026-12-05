@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Build data/snapshot.js for Diamond Passport.
-Sources: MLB Stats API (LMB + winter leagues), npb.jp (NPB, English),
+Sources: MLB Stats API (LMB + Mexican Pacific League), npb.jp (NPB, English),
 eng.koreabaseball.com (KBO, English), Google News RSS (news)."""
 import io, json, re, sys, time, datetime as dt
 import xml.etree.ElementTree as ET
@@ -181,6 +181,8 @@ def lmb():
 OUT["lmb"] = safe("lmb", lmb) or {}
 
 def sultanes_winter():
+    # Only Sultanes players now on Mexican Pacific League (LMP, leagueId 132) clubs
+    lmp = {t["id"] for t in get(f"{S}/teams?sportId=17&leagueIds=132&season={SEASON}").json()["teams"]}
     r = get(f"{S}/teams/562/roster?season={SEASON}&rosterType=fullSeason").json()["roster"]
     out = []
     for p in r:
@@ -190,7 +192,7 @@ def sultanes_winter():
         except Exception:
             continue
         ct = pp.get("currentTeam") or {}
-        if ct.get("id") and ct["id"] != 562:
+        if ct.get("id") in lmp:
             out.append({"id": pid, "name": pp["fullName"], "pos": p["position"]["abbreviation"], "teamId": ct["id"], "team": ct.get("name")})
     return out
 OUT["sultanesWinter"] = safe("sultanes winter", sultanes_winter) or []
@@ -233,8 +235,33 @@ def news():
             k = re.sub(r"\W+", "", i["title"].lower())[:60]
             if k in seen: continue
             seen.add(k); uniq.append(i)
-        out[key] = uniq[:40]
+        out[key] = [i for i in (resolve(i) for i in uniq[:40]) if i][:30]
     return out
+
+# Google News RSS links are redirect pages that often fail on iPhone.
+# Resolve each one to the publisher's real article URL; drop any that can't be resolved.
+_PREV = {}
+try:
+    _old = open("data/snapshot.js", encoding="utf-8").read()
+    for _items in json.loads(_old[_old.index("{"):_old.rindex("}") + 1]).get("news", {}).values():
+        for _i in _items:
+            if _i.get("gnews") and _i.get("link"): _PREV[_i["gnews"]] = _i["link"]
+except Exception:
+    pass
+def resolve(i):
+    from googlenewsdecoder import gnewsdecoder
+    g = i["link"]
+    if g in _PREV:
+        return {**i, "link": _PREV[g], "gnews": g}
+    for attempt in range(3):
+        try:
+            r = gnewsdecoder(g, interval=0.3)
+            if r.get("success") and r.get("decoded_url", "").startswith("http"):
+                return {**i, "link": r["decoded_url"], "gnews": g}
+        except Exception:
+            pass
+        time.sleep(1.5 * (attempt + 1))
+    return None
 OUT["news"] = news()
 OUT["feeds"] = {k: [gnews_url(*f) for f in v] for k, v in FEEDS.items()}
 OUT["errors"] = ERR

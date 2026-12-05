@@ -3,7 +3,6 @@
 'use strict';
 const SNAP = window.SNAPSHOT || {};
 const API = 'https://statsapi.mlb.com/api/v1';
-const RSS2JSON = 'https://api.rss2json.com/v1/api.json?rss_url=';
 const $main = document.getElementById('main');
 
 /* ---------- reference data ---------- */
@@ -42,8 +41,9 @@ const KBO_META = {
 const KBO_BY_UPPER = Object.fromEntries(Object.entries(KBO_META).map(([c, m]) => [(SNAP.kbo?.teams?.[c]?.name || c), c]));
 const NEWS_KEYS = {
   sultanes: { label: 'Sultanes', color: '#c8102e' }, buffaloes: { label: 'Buffaloes', color: '#b49759' }, lions: { label: 'Lions', color: '#074ca1' },
-  lmb: { label: 'LMB', color: '#0b2b5c' }, npb: { label: 'NPB', color: '#0a1a3a' }, kbo: { label: 'KBO', color: '#3b6fb6' }, winter: { label: 'Winter ball', color: '#1f7a4d' },
+  lmb: { label: 'LMB', color: '#0b2b5c' }, npb: { label: 'NPB', color: '#0a1a3a' }, kbo: { label: 'KBO', color: '#3b6fb6' }, winter: { label: 'LMP', color: '#1f7a4d' },
 };
+const MEX_LEAGUES = new Set([125, 132]);
 const LEAGUE_NAME = { lmb: 'Liga Mexicana de Béisbol', npb: 'Nippon Professional Baseball', kbo: 'KBO League' };
 
 /* ---------- helpers ---------- */
@@ -191,13 +191,6 @@ const pHref = p => `#/player/${p.league}/${encodeURIComponent(p.id)}`;
 
 /* ---------- news ---------- */
 const newsState = { items: null, live: false, loading: null };
-function parseRssItem(i, key) {
-  let title = i.title || ''; let source = '';
-  const m = title.match(/^(.*) - ([^-]+)$/);
-  if (m) { title = m[1]; source = m[2].trim(); }
-  const d = i.pubDate ? new Date(i.pubDate.replace(' ', 'T') + 'Z').toISOString() : null;
-  return { title, link: i.link, source, date: d, key };
-}
 function snapshotNews() {
   const all = [];
   Object.entries(SNAP.news || {}).forEach(([k, arr]) => arr.forEach(i => all.push({ ...i, key: k })));
@@ -210,24 +203,9 @@ function dedupe(items) {
   return out;
 }
 function loadNews() {
-  if (newsState.loading) return newsState.loading;
-  newsState.items = dedupe(snapshotNews());
-  newsState.loading = (async () => {
-    // Live refresh for the three clubs; league feeds come from the scheduled snapshot.
-    const res = [];
-    for (const k of ['sultanes', 'buffaloes', 'lions']) {
-      for (const u of (SNAP.feeds?.[k] || [])) {
-        try { const d = await getJSON(RSS2JSON + encodeURIComponent(u), 15 * 60000); if (d.status === 'ok') res.push(...(d.items || []).map(i => parseRssItem(i, k))); } catch { /* keep snapshot */ }
-      }
-    }
-    if (res.length) {
-      newsState.live = true;
-      const lang = {}; snapshotNews().forEach(i => { lang[i.title] = i.lang; });
-      newsState.items = dedupe([...res.map(i => ({ ...i, lang: lang[i.title] || (/[áéíóúñ¿]/i.test(i.title) ? 'es' : 'en') })), ...snapshotNews()]);
-    }
-    return newsState.items;
-  })();
-  return newsState.loading;
+  // Headlines come from the data file, refreshed on a schedule. Every link is the publisher's real article URL.
+  if (!newsState.items) newsState.items = dedupe(snapshotNews());
+  return (newsState.loading ||= Promise.resolve(newsState.items));
 }
 const cleanTitle = t => String(t || '').replace(/\s*\|\s*Pacific League\.com.*$/i, '').replace(/\s*\|\s*Professional baseball\s*$/i, '');
 function newsRow(i) {
@@ -240,9 +218,10 @@ function newsRow(i) {
 
 /* ---------- games ---------- */
 async function fetchGames(date) {
-  const url = `${API}/schedule?sportId=17&sportId=23&date=${date}&hydrate=linescore,team,decisions,probablePitcher`;
+  const url = `${API}/schedule?sportId=17&sportId=23&date=${date}&hydrate=linescore,team,decisions,probablePitcher,broadcasts(all)`;
+  // Only Mexican leagues: LMB (125) and Liga Mexicana del Pacífico (132)
   const d = await getJSON(url, 30000);
-  return (d.dates?.[0]?.games || []);
+  return (d.dates?.[0]?.games || []).filter(g => MEX_LEAGUES.has(g.teams.home.team.league?.id) && MEX_LEAGUES.has(g.teams.away.team.league?.id));
 }
 function gameState(g) {
   const s = g.status;
@@ -268,18 +247,39 @@ function gameCard(g) {
   if (st.cls === 'final' && g.decisions) foot = `W: ${esc(g.decisions.winner?.fullName || '—')} · L: ${esc(g.decisions.loser?.fullName || '—')}`;
   else if (!started) foot = `${esc(a.probablePitcher?.fullName || 'TBD')} vs ${esc(h.probablePitcher?.fullName || 'TBD')}`;
   else foot = esc(g.venue?.name || '');
-  return `<button class="game ${mine ? 'mine' : ''}" data-game="${g.gamePk}">
+  const w = watchLink(g, st);
+  return `<div class="gcard"><button class="game ${mine ? 'mine' : ''}" data-game="${g.gamePk}">
     <div class="game-head"><span>${esc(shortLeague(h.team.league?.name || ''))}</span><span class="pill ${st.cls}">${esc(st.label)}</span></div>
     ${row(a, 'away')}${row(h, 'home')}
-    <div class="game-foot">${foot}${sulCount ? ` · <b style="color:var(--sul-2)">${sulCount} Sultanes player${sulCount > 1 ? 's' : ''}</b>` : ''}</div></button>`;
+    <div class="game-foot">${foot}${sulCount ? ` · <b style="color:var(--sul-2)">${sulCount} Sultanes player${sulCount > 1 ? 's' : ''}</b>` : ''}</div></button>${w}</div>`;
+}
+/* ---------- watching ---------- */
+const STREAMS = {
+  mlbtv: pk => `https://www.mlb.com/tv/g${pk}`,
+  lmbtv: 'https://www.lmb.tv/',
+  pltv: 'https://pacificleague.com/en/ptv',
+  soop: 'https://kbo.sooplive.com/',
+};
+function streamFor(g) {
+  const b = (g.broadcasts || []).find(x => /MLB\.TV/i.test(x.name || ''));
+  if (b) return { url: STREAMS.mlbtv(g.gamePk), name: 'MLB.TV' };
+  if (g.teams?.home?.team?.league?.id === 125) return { url: STREAMS.lmbtv, name: 'LMB TV' };
+  return null;
+}
+function watchLink(g, st) {
+  const s = streamFor(g); if (!s) return '';
+  const label = st.cls === 'final' ? 'Watch replay' : st.cls === 'live' ? 'Watch live' : 'Watch at first pitch';
+  return `<a class="watch ${st.cls === 'live' ? 'on' : ''}" href="${esc(s.url)}" target="_blank" rel="noopener"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 5v14l11-7z"/></svg>${label} · ${esc(s.name)}</a>`;
 }
 function shortLeague(n) {
-  return ({ 'Liga Mexicana del Pacifico': 'LMP · Mexico', 'Liga Venezuela Beisbol Profesional': 'LVBP · Venezuela', 'Liga de Beisbol Dominicano': 'LIDOM · Dominican Rep.', 'Liga de Beisbol Profesional Roberto Clemente': 'LBPRC · Puerto Rico', 'Australian Baseball League': 'ABL · Australia', 'Mexican League': 'LMB · Mexico', 'Caribbean Series': 'Caribbean Series', 'Arizona Fall League': 'Arizona Fall League' })[n] || n;
+  return ({ 'Liga Mexicana del Pacifico': 'LMP', 'Mexican League': 'LMB' })[n] || n;
 }
 async function openGame(pk) {
   openSheet('<div class="skel" style="height:220px"></div>');
   try {
-    const [ls, box] = await Promise.all([getJSON(`${API}/game/${pk}/linescore`, 20000), getJSON(`${API}/game/${pk}/boxscore`, 20000)]);
+    const [ls, box, sch] = await Promise.all([getJSON(`${API}/game/${pk}/linescore`, 20000), getJSON(`${API}/game/${pk}/boxscore`, 20000), getJSON(`${API}/schedule?gamePk=${pk}&hydrate=broadcasts(all),team`, 20000).catch(() => null)]);
+    const sg = sch?.dates?.[0]?.games?.[0];
+    const watch = sg ? watchLink(sg, gameState({ ...sg, linescore: ls })) : '';
     const inn = ls.innings || [];
     const n = Math.max(9, inn.length);
     const head = Array.from({ length: n }, (_, i) => `<th>${i + 1}</th>`).join('');
@@ -308,9 +308,10 @@ async function openGame(pk) {
     const state = ls.currentInning ? `${ls.inningState || ''} ${ls.currentInningOrdinal || ''}` : '';
     openSheet(`<p class="eyebrow">Game ${pk} ${state ? '· ' + esc(state) : ''}</p>
       <h2 id="sheet-title" style="margin:6px 0 14px">${esc(at.name)} at ${esc(ht.name)}</h2>
+      ${watch ? `<div class="sheet-watch">${watch}</div>` : ''}
       ${lsTbl}
       <div class="section"><h3 style="margin-bottom:8px">Box score</h3>${batters('away')}${pitchers('away')}<div style="height:12px"></div>${batters('home')}${pitchers('home')}</div>
-      <p class="note">Live data from the MLB Stats API. Tap a player for his career page.</p>`);
+      <p class="note">Live league data. Tap a player for his career page.</p>`);
   } catch (e) {
     openSheet(`<h2 id="sheet-title">Game details unavailable</h2><p class="muted">The box score could not be loaded. Try again in a minute.</p>`);
   }
@@ -360,13 +361,13 @@ async function viewHome() {
   const orx = npbRecord(MY.npb), lio = kboRecord(MY.kbo);
   const render = () => `
     <p class="eyebrow">Your clubs</p>
-    <h1 style="margin:6px 0 14px">Baseball without MLB</h1>
+    <h1 style="margin:6px 0 14px">Mexico · Japan · Korea</h1>
     <div class="grid g3">
       ${clubCard('sul', 'lmb:562', sulRec, 'Monterrey · LMB Zona Norte')}
       ${clubCard('orx', 'npb:b', orx, 'Osaka · NPB Pacific League')}
       ${clubCard('lio', 'kbo:SS', lio, 'Daegu · KBO League')}
     </div>
-    <div class="section"><div class="section-head"><h2>Live winter ball</h2><a href="#/scores">All scores →</a></div><div id="home-games"><div class="skel" style="height:120px"></div></div></div>
+    <div class="section"><div class="section-head"><h2>Mexican Pacific League · live</h2><a href="#/scores">All scores →</a></div><div id="home-games"><div class="skel" style="height:120px"></div></div></div>
     <div class="section"><div class="section-head"><h2>Countdown to Opening Day</h2></div>
       <div class="offseason">${OPENERS.map(o => `<div class="card os">${teamLogo(o.league + ':' + MY[o.league])}<div>
         ${o.date ? `<div class="countdown">${daysUntil(o.date)} <span class="small muted" style="font-family:var(--fb)">days</span></div>` : `<div class="countdown" style="font-size:22px">TBA</div>`}
@@ -374,7 +375,7 @@ async function viewHome() {
         <div class="small muted">${esc(o.note)}</div></div></div>`).join('')}</div></div>
     <div class="grid g2 section">
       <div><div class="section-head"><h2>Top stories</h2><a href="#/news">More news →</a></div><div class="card pad news-list" id="home-news">${(newsState.items || []).filter(i => ['sultanes', 'buffaloes', 'lions'].includes(i.key)).slice(0, 7).map(newsRow).join('')}</div></div>
-      <div><div class="section-head"><h2>Sultanes in winter ball</h2><a href="#/team/lmb/562">Roster →</a></div>
+      <div><div class="section-head"><h2>Sultanes in the LMP</h2><a href="#/team/lmb/562">Roster →</a></div>
         <div class="card pad">${winterList(8)}</div></div>
     </div>`;
   $main.innerHTML = render();
@@ -387,7 +388,7 @@ async function viewHome() {
     if (!games.length) { date.setDate(date.getDate() - 1); games = await fetchGames(localISO(date)); label = 'Yesterday'; }
     if (!document.body.contains(box)) return;
     games.sort((x, y) => rankGame(y) - rankGame(x));
-    box.innerHTML = games.length ? `<p class="small muted" style="margin:0 0 8px">${label} · ${games.length} games across the winter leagues</p><div class="strip">${games.slice(0, 12).map(gameCard).join('')}</div>` : '<div class="card empty">No games scheduled today.</div>';
+    box.innerHTML = games.length ? `<p class="small muted" style="margin:0 0 8px">${label} · ${games.length} LMP games</p><div class="strip">${games.slice(0, 12).map(gameCard).join('')}</div>` : '<div class="card empty">No games scheduled today.</div>';
   } catch { box.innerHTML = '<div class="card empty">Live scores are unavailable right now.</div>'; }
 }
 function rankGame(g) {
@@ -399,9 +400,9 @@ function rankGame(g) {
 }
 function winterList(limit) {
   const list = (SNAP.sultanesWinter || []).slice().sort((a, b) => a.team.localeCompare(b.team));
-  if (!list.length) return '<p class="muted">No winter assignments found.</p>';
+  if (!list.length) return '<p class="muted">No Sultanes players are on LMP rosters right now.</p>';
   const rows = (limit ? list.slice(0, limit) : list).map(p => `<a class="kv" style="text-decoration:none" href="#/player/lmb/${p.id}"><span><b>${esc(p.name)}</b> <span class="muted small">${esc(p.pos)}</span></span><span class="tcell small">${lmbLogo(p.teamId, 'sm')}${esc(p.team)}</span></a>`).join('');
-  return rows + (limit && list.length > limit ? `<p class="note">${list.length - limit} more on the <a href="#/team/lmb/562/winter">Sultanes winter tab</a>.</p>` : '');
+  return rows + (limit && list.length > limit ? `<p class="note">${list.length - limit} more on the <a href="#/team/lmb/562/winter">Sultanes LMP tab</a>.</p>` : '');
 }
 
 async function viewScores(params) {
@@ -410,7 +411,7 @@ async function viewScores(params) {
     <div class="datebar"><button aria-label="Previous day" data-d="-1">‹</button><input type="date" value="${date}" aria-label="Date"><button aria-label="Next day" data-d="1">›</button><button class="today">Today</button></div>
     <div class="chips" id="lg-chips"></div><div id="games"><div class="games">${'<div class="skel" style="height:130px"></div>'.repeat(6)}</div></div>
     <div class="section"><h2 style="margin-bottom:10px">LMB · NPB · KBO</h2><div class="offseason">${OPENERS.map(o => `<div class="card os">${teamLogo(o.league + ':' + MY[o.league])}<div><b style="font:600 15px var(--fb)">${esc(LEAGUE_NAME[o.league])}</b><div class="small muted">Offseason · ${o.date ? 'opens ' + new Date(o.date + 'T12:00:00').toLocaleDateString(undefined, { month: 'long', day: 'numeric', year: 'numeric' }) : 'opening date TBA'}</div></div></div>`).join('')}</div>
-    <p class="note">Scores cover the Mexican Pacific League (LMP) and other winter leagues from the MLB Stats API. LMB games will appear here when the 2027 season starts.</p></div>`;
+    <p class="note">Scores cover Mexico’s winter league (LMP) now and the LMB once the 2027 season starts. NPB and KBO are in their offseason.</p></div>`;
   const go = d => { location.hash = '#/scores?date=' + d; };
   $main.querySelectorAll('[data-d]').forEach(b => b.onclick = () => { const d = new Date(date + 'T12:00:00'); d.setDate(d.getDate() + Number(b.dataset.d)); go(localISO(d)); });
   $main.querySelector('.today').onclick = () => go(localISO(new Date()));
@@ -421,7 +422,7 @@ async function viewScores(params) {
     if (!document.body.contains(box)) return;
     if (!games.length) { box.innerHTML = '<div class="card empty">No games on this date.</div>'; return; }
     const leagues = [...new Set(games.map(g => shortLeague(g.teams.home.team.league?.name || 'Other')))];
-    let sel = leagues.find(l => l.startsWith('LMP')) ? 'LMP · Mexico' : 'All';
+    let sel = 'All';
     const chips = document.getElementById('lg-chips');
     const draw = () => {
       chips.innerHTML = ['All', ...leagues].map(l => `<button class="chip ${l === sel ? 'on' : ''}" data-l="${esc(l)}">${esc(l)}</button>`).join('');
@@ -445,7 +446,7 @@ async function viewNews(params) {
   const draw = () => {
     const items = (newsState.items || []).filter(i => sel === 'all' || (sel === 'mine' ? ['sultanes', 'buffaloes', 'lions'].includes(i.key) : i.key === sel));
     document.getElementById('news').innerHTML = items.length ? items.slice(0, 80).map(newsRow).join('') : '<div class="empty">No stories in the last 30 days.</div>';
-    document.getElementById('news-note').textContent = (newsState.live ? 'Live headlines' : 'Saved headlines from ' + new Date(SNAP.generatedAt).toLocaleString()) + ' via Google News. Spanish-language stories are marked ES.';
+    document.getElementById('news-note').textContent = 'Headlines updated ' + new Date(SNAP.generatedAt).toLocaleString(undefined, { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }) + '. Tap a headline to read it on the publisher’s site. Spanish-language stories are marked ES.';
   };
   $main.querySelector('.chips').onclick = e => { const b = e.target.closest('[data-f]'); if (!b) return; sel = b.dataset.f; $main.querySelectorAll('.chip').forEach(c => c.classList.toggle('on', c.dataset.f === sel)); draw(); };
   draw();
@@ -625,7 +626,7 @@ async function viewTeam(params, parts) {
   if (lg === 'npb') { rec = npbRecord(code); sub = `NPB · ${rec?.league || ''} · ${NPB_META[code]?.city || ''}`; }
   if (lg === 'kbo') { rec = kboRecord(code); sub = `KBO League · ${KBO_META[code]?.city || ''}`; }
   const bg = HERO_BG[key] || `linear-gradient(135deg,${lg === 'npb' ? NPB_META[code].color : lg === 'kbo' ? KBO_META[code].color : '#1b2b3d'},#1b2b3d)`;
-  const tabs = [['overview', 'Overview'], ['roster', 'Roster'], ['stats', 'Stats'], ...(key === 'lmb:562' ? [['winter', 'Winter ball']] : []), ...(lg === 'lmb' ? [['schedule', 'Schedule']] : []), ['news', 'News']];
+  const tabs = [['overview', 'Overview'], ['roster', 'Roster'], ['stats', 'Stats'], ...(key === 'lmb:562' ? [['winter', 'LMP winter']] : []), ...(lg === 'lmb' ? [['schedule', 'Schedule']] : []), ['news', 'News']];
   const tab = tabs.some(t => t[0] === tab0) ? tab0 : 'overview';
   $main.innerHTML = `<button class="back" onclick="history.length>1?history.back():location.hash='#/home'">‹ Back</button>
     <section class="hero" style="background:${bg}">
@@ -650,7 +651,7 @@ async function viewTeam(params, parts) {
     if (nk) { const draw = () => { const el = document.getElementById('tnews'); if (el) el.innerHTML = (newsState.items || []).filter(i => i.key === nk).slice(0, 6).map(newsRow).join('') || '<div class="empty">No recent stories.</div>'; }; draw(); loadNews().then(draw); }
   } else if (tab === 'roster') box.innerHTML = rosterView(key);
   else if (tab === 'stats') box.innerHTML = teamStatTables(key);
-  else if (tab === 'winter') box.innerHTML = `<div class="card pad">${winterList(0)}</div><p class="note">Current team assignments from the MLB Stats API, refreshed with each data update. Tap a player for his winter stats.</p>`;
+  else if (tab === 'winter') box.innerHTML = `<div class="card pad">${winterList(0)}</div><p class="note">Sultanes players now with Mexican Pacific League (LMP) clubs. Tap a player for his stats.</p>`;
   else if (tab === 'news') {
     const k = nk || lg;
     const draw = () => { box.innerHTML = `<div class="card pad news-list">${(newsState.items || []).filter(i => i.key === k).slice(0, 40).map(newsRow).join('') || '<div class="empty">No recent stories.</div>'}</div>${!nk ? `<p class="note">Showing ${esc(LEAGUE_NAME[lg])} news.</p>` : ''}`; };
@@ -709,10 +710,10 @@ async function viewLmbPlayer(id, p, back) {
     const pp = (await getJSON(`${API}/people/${id}?hydrate=currentTeam`, 600000)).people[0];
     const isP = pp.primaryPosition?.code === '1';
     const groups = isP ? ['pitching', 'hitting'] : ['hitting', 'pitching'];
-    const scopes = ['sportId=1', 'leagueListId=milb_all', 'sportId=23', 'leagueListId=win_all', 'sportId=31', 'sportId=32'];
+    const scopes = ['sportId=23', 'leagueListId=win_all'];
     const res = await Promise.all(groups.flatMap(g => scopes.map(s => getJSON(`${API}/people/${id}/stats?stats=yearByYear&group=${g}&${s}`, 600000).then(d => ({ g, splits: (d.stats?.[0]?.splits || []) })).catch(() => ({ g, splits: [] })))));
     const by = { hitting: [], pitching: [] };
-    res.forEach(r => by[r.g].push(...r.splits.filter(s => s.team)));
+    res.forEach(r => by[r.g].push(...r.splits.filter(s => s.team && MEX_LEAGUES.has(s.league?.id))));
     Object.values(by).forEach(a => a.sort((x, y) => (y.season - x.season) || String(x.league?.name).localeCompare(String(y.league?.name))));
     const teamKey = p?.team || 'lmb:562';
     const bg = HERO_BG[teamKey] || 'linear-gradient(135deg,#1b2b3d,#0d1b2a)';
@@ -730,14 +731,43 @@ async function viewLmbPlayer(id, p, back) {
       <div class="hero-row"><img class="headshot" src="${headshot(id)}" alt="${esc(pp.fullName)}"><div>
         <p class="eyebrow" style="color:rgba(255,255,255,.7)">${esc(p ? teamName(p.team) : (cur?.name || ''))}</p><h1>${esc(pp.fullName)}${pp.primaryNumber ? ` <span style="opacity:.6">#${esc(pp.primaryNumber)}</span>` : ''}</h1>
         <div class="sub">${esc(pp.primaryPosition?.name || '')}${cur && (!p || String(cur.id) !== p.team.split(':')[1]) ? ` · Now with ${esc(cur.name)}` : ''}</div></div></div>
-      <div class="bio" style="color:#fff">${[['Age', age], ['Born', pp.birthDate ? new Date(pp.birthDate + 'T12:00:00').toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric' }) : ''], ['From', [pp.birthCity, pp.birthCountry].filter(Boolean).join(', ')], ['Bats / Throws', `${pp.batSide?.code || '—'} / ${pp.pitchHand?.code || '—'}`], ['Height', pp.height], ['Weight', pp.weight ? pp.weight + ' lb' : ''], ['MLB debut', pp.mlbDebutDate ? new Date(pp.mlbDebutDate + 'T12:00:00').getFullYear() : 'None']].map(([k, v]) => `<div><span style="color:rgba(255,255,255,.7)">${k}</span><b>${esc(v || '—')}</b></div>`).join('')}</div>
+      <div class="bio" style="color:#fff">${[['Age', age], ['Born', pp.birthDate ? new Date(pp.birthDate + 'T12:00:00').toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric' }) : ''], ['From', [pp.birthCity, pp.birthCountry].filter(Boolean).join(', ')], ['Bats / Throws', `${pp.batSide?.code || '—'} / ${pp.pitchHand?.code || '—'}`], ['Height', pp.height], ['Weight', pp.weight ? pp.weight + ' lb' : '']].map(([k, v]) => `<div><span style="color:rgba(255,255,255,.7)">${k}</span><b>${esc(v || '—')}</b></div>`).join('')}</div>
     </section>
     ${tiles.length ? `<h3 style="margin-top:18px">${SNAP.season} LMB ${isP ? 'pitching' : 'batting'}</h3><div class="statline">${tiles.map(([k, v]) => `<div><b>${esc(v ?? '—')}</b><span>${k}</span></div>`).join('')}</div>` : ''}
     ${groups.map(ybyTable).join('') || '<p class="muted">No career stats available.</p>'}
-    <p class="note">Live from the MLB Stats API: LMB, winter leagues, minor leagues and MLB.</p>`;
+    <p class="note">Mexican career only: LMB and LMP (Mexican Pacific League).</p>`;
   } catch {
     $main.innerHTML = back + '<div class="card empty">This player page could not be loaded. Check your connection and try again.</div>';
   }
+}
+
+/* ---------- watch ---------- */
+async function viewWatch() {
+  const card = (logoKey, title, sub, rows) => `<div class="card pad wcard"><div class="row" style="gap:12px;align-items:center;margin-bottom:10px">${teamLogo(logoKey)}<div><h2 style="margin:0">${esc(title)}</h2><div class="small muted">${esc(sub)}</div></div></div>${rows.map(r => `<a class="kv wrow" href="${esc(r.url)}" target="_blank" rel="noopener"><span><b>${esc(r.name)}</b><span class="small muted" style="display:block">${esc(r.what)}</span></span><span class="wcost">${esc(r.cost)} ›</span></a>`).join('')}</div>`;
+  $main.innerHTML = `<p class="eyebrow">Live video</p><h1 style="margin:6px 0 6px">Watch</h1>
+    <p class="muted" style="margin:0 0 14px">Tap a game to open its official live stream. Streams play in the broadcaster’s app or site.</p>
+    <div class="section" style="margin-top:0"><div class="section-head"><h2>Mexican Pacific League · today</h2><a href="#/scores">All scores →</a></div><div id="watch-games"><div class="skel" style="height:120px"></div></div></div>
+    <div class="grid g3 section">
+      ${card('lmb:562', 'Sultanes · LMB', 'Season starts April 15, 2027', [
+        { name: 'LMB TV', what: 'Official LMB streaming service. Every Sultanes game, live and on demand.', cost: 'Paid', url: STREAMS.lmbtv },
+        { name: 'MLB.TV', what: 'Carries Mexican Pacific League games now, where many Sultanes play in winter.', cost: 'Paid', url: 'https://www.mlb.com/live-stream-games/subscribe' },
+      ])}
+      ${card('npb:b', 'Buffaloes · NPB', 'Season starts March 26, 2027', [
+        { name: 'Pacific League TV', what: 'Official stream for all 6 Pacific League clubs, including every Orix game. English site.', cost: 'About $11/mo', url: STREAMS.pltv },
+      ])}
+      ${card('kbo:SS', 'Lions · KBO', '2027 schedule not yet released', [
+        { name: 'SOOP · KBO Global', what: 'Official international stream. Every KBO game, live and replay, free outside Korea.', cost: 'Free', url: STREAMS.soop },
+      ])}
+    </div>
+    <p class="note">Sources: <a href="https://www.debate.com.mx/deportes/lmp-donde-y-a-que-hora-ver-en-vivo-el-duelo-entre-algodoneros-y-jaguares-20261112-0145.html" target="_blank" rel="noopener">Debate (LMP on MLB.TV)</a>, <a href="https://www.lmb.tv/" target="_blank" rel="noopener">LMB TV</a>, <a href="https://pacificleague.com/en/ptv" target="_blank" rel="noopener">Pacific League TV</a>, <a href="https://www.kcurrent.net/2026/09/how-to-watch-kbo-baseball-in-us-legal.html" target="_blank" rel="noopener">K-Current (KBO on SOOP)</a>. The live-game buttons use each game’s broadcast listing from the league data feed.</p>`;
+  const box = document.getElementById('watch-games');
+  try {
+    let date = new Date(); let games = await fetchGames(localISO(date)); let label = 'Today';
+    if (!games.length) { date.setDate(date.getDate() - 1); games = await fetchGames(localISO(date)); label = 'Yesterday (replays)'; }
+    if (!document.body.contains(box)) return;
+    games.sort((x, y) => rankGame(y) - rankGame(x));
+    box.innerHTML = games.length ? `<p class="small muted" style="margin:0 0 8px">${label} · ${games.length} games</p><div class="games">${games.map(gameCard).join('')}</div>` : '<div class="card empty">No Mexican league games today. Check back tomorrow.</div>';
+  } catch { box.innerHTML = '<div class="card empty">Games are unavailable right now. Check your connection and try again.</div>'; }
 }
 
 /* ---------- router ---------- */
@@ -747,7 +777,7 @@ function currentRoute() {
   const parts = path.split('/').filter(Boolean);
   return { view: parts[0] || 'home', parts: parts.slice(1), params: Object.fromEntries(new URLSearchParams(qs || '')) };
 }
-const VIEWS = { home: viewHome, scores: viewScores, news: viewNews, standings: viewStandings, players: viewPlayers, team: viewTeam, player: viewPlayer };
+const VIEWS = { home: viewHome, scores: viewScores, watch: viewWatch, news: viewNews, standings: viewStandings, players: viewPlayers, team: viewTeam, player: viewPlayer };
 function route() {
   const r = currentRoute();
   const fn = VIEWS[r.view] || viewHome;
@@ -763,4 +793,5 @@ const up = document.getElementById('updated');
 if (SNAP.generatedAt) up.textContent = 'Stats updated ' + new Date(SNAP.generatedAt).toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
 loadNews();
 route();
+if ('serviceWorker' in navigator && location.protocol === 'https:') navigator.serviceWorker.register('sw.js').catch(() => {});
 })();

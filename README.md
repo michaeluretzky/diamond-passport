@@ -26,3 +26,9 @@ pip install requests pandas lxml
 python scripts/build_data.py
 python -m http.server 8000
 ```
+
+## iPhone app
+Diamond Passport is an installable web app. On iPhone, open the app link in Safari, tap Share, then Add to Home Screen. It opens full screen with its own icon and works offline from the last saved data.
+
+## Scope
+Mexican (LMB, LMP), Japanese (NPB) and Korean (KBO) baseball only. Watch links: LMP games on MLB.TV (per-game broadcast listing), LMB TV, Pacific League TV, and SOOP KBO Global.
