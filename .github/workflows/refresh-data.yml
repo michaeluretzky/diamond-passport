@@ -1,24 +1,79 @@
-name: Refresh baseball data
+name: Refresh data and deploy
+# News, stats, standings and the KBO/NPB/LMB JSON feeds rebuild every 15 minutes,
+# then the whole app is published to GitHub Pages. GitHub may delay scheduled runs.
 on:
   schedule:
-    - cron: "17 */6 * * *"
+    - cron: "*/15 * * * *"
+  push:
+    branches: [master]
   workflow_dispatch:
 permissions:
   contents: write
+  pages: write
+  id-token: write
+concurrency:
+  group: pages
+  cancel-in-progress: false
 jobs:
-  refresh:
+  build:
     runs-on: ubuntu-latest
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - run: pip install requests pandas lxml googlenewsdecoder
-      - run: python scripts/build_data.py
-      - name: Commit snapshot
+          cache: pip
+      # Keep the last snapshot and the KBO name map between runs, so news links that
+      # were already resolved are not decoded again.
+      - name: Restore data cache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            data/snapshot.js
+            data/kbo_names.json
+          key: dp-data-${{ github.run_id }}
+          restore-keys: dp-data-
+      - run: pip install requests pandas lxml html5lib googlenewsdecoder
+      - name: Build news, stats and rosters
+        run: python scripts/build_data.py
+        continue-on-error: true
+      - name: Build live feeds (api/v1)
+        run: python scripts/build_feeds.py
+      - name: Save data cache
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            data/snapshot.js
+            data/kbo_names.json
+          key: dp-data-${{ github.run_id }}
+      # Commit the snapshot to the repo only every 6 hours (so the repo history stays small).
+      - name: Commit snapshot (every 6 hours)
+        if: github.event_name == 'schedule'
         run: |
-          git config user.name "diamond-passport-bot"
-          git config user.email "actions@users.noreply.github.com"
-          git add data/snapshot.js
-          git diff --cached --quiet || git commit -m "Refresh data snapshot"
-          git push
+          H=$(date -u +%H); M=$(date -u +%M)
+          if [ $((10#$H % 6)) -eq 0 ] && [ $((10#$M)) -lt 15 ]; then
+            git config user.name "diamond-passport-bot"
+            git config user.email "actions@users.noreply.github.com"
+            git add data/snapshot.js data/kbo_names.json api
+            git diff --cached --quiet || git commit -m "Refresh data snapshot"
+            git push || true
+          fi
+      - name: Stage site
+        run: |
+          mkdir -p _site
+          cp -r index.html app.css app.js sw.js manifest.webmanifest icons data api _site/
+          touch _site/.nojekyll
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: _site
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4

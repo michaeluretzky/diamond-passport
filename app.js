@@ -317,6 +317,55 @@ async function openGame(pk) {
   }
 }
 
+/* ---------- KBO / NPB feed (api/v1, built by scripts/build_feeds.py) ---------- */
+const FEED_LG = { kbo: 'KBO', npb: 'NPB' };
+function feedCard(lg, g) {
+  const started = g.status === 'live' || g.status === 'final';
+  const cls = g.status === 'live' ? 'live' : g.status === 'final' ? 'final' : g.status === 'postponed' ? 'final' : 'pre';
+  const label = g.status === 'scheduled' ? new Date(g.start_time_utc).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }) : g.status === 'postponed' ? 'Postponed' : g.inning_display;
+  const mine = [g.away.name, g.home.name].some(n => /Samsung Lions|ORIX Buffaloes/i.test(n));
+  const win = side => g.status === 'final' && g[side].score > g[side === 'away' ? 'home' : 'away'].score;
+  const row = side => { const t = g[side]; return `<div class="trow ${g.status === 'final' ? (win(side) ? 'win' : 'lose') : ''}">${mono(t.code, '#1b2b3d', 'sm')}<span class="tn">${esc(t.name)}</span><span class="sc">${started && t.score >= 0 ? t.score : ''}</span></div>`; };
+  const foot = g.status === 'scheduled' ? `${esc(g.away.starter_name)} vs ${esc(g.home.starter_name)}` : esc(g.card_summary);
+  const w = g.official_stream_url ? `<a class="watch ${g.status === 'live' ? 'on' : ''}" href="${esc(g.official_stream_url)}" target="_blank" rel="noopener"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 5v14l11-7z"/></svg>${g.status === 'live' ? 'Watch live' : g.status === 'final' ? 'Watch replay' : 'Watch at first pitch'} · ${lg === 'kbo' ? 'SOOP KBO' : 'Pacific League TV'}</a>` : '';
+  return `<div class="gcard"><button class="game ${mine ? 'mine' : ''}" data-feed="${lg}/${esc(g.id)}"><div class="game-head"><span>${FEED_LG[lg]}</span><span class="pill ${cls}">${esc(label)}</span></div>${row('away')}${row('home')}<div class="game-foot">${foot}</div></button>${w}</div>`;
+}
+async function drawAsia() {
+  const box = document.getElementById('asia'); if (!box) return;
+  const feeds = await Promise.all(Object.keys(FEED_LG).map(lg => getJSON(`api/v1/${lg}/scoreboard.json?t=${Math.floor(Date.now() / 60000)}`, 60000).then(d => [lg, d]).catch(() => [lg, null])));
+  if (!document.body.contains(box)) return;
+  const cards = [], off = [];
+  for (const [lg, d] of feeds) {
+    if (d && d.games.length) d.games.forEach(g => cards.push(feedCard(lg, g)));
+    else {
+      const o = OPENERS.find(x => x.league === lg);
+      off.push(`<div class="card os">${teamLogo(lg + ':' + MY[lg])}<div><b style="font:600 15px var(--fb)">${esc(LEAGUE_NAME[lg])}</b><div class="small muted">${d ? esc(d.season_phase) : 'Feed unavailable'} · ${d && d.season_phase !== 'Offseason' ? 'no games today' : o?.date ? 'opens ' + new Date(o.date + 'T12:00:00').toLocaleDateString(undefined, { month: 'long', day: 'numeric', year: 'numeric' }) : 'opening date TBA'}</div></div></div>`);
+    }
+  }
+  box.innerHTML = (cards.length ? `<div class="games">${cards.join('')}</div>` : '') + (off.length ? `<div class="offseason" ${cards.length ? 'style="margin-top:12px"' : ''}>${off.join('')}</div>` : '');
+}
+async function openFeedGame(key) {
+  const [lg, id] = key.split('/');
+  openSheet('<div class="skel" style="height:220px"></div>');
+  try {
+    const d = await getJSON(`api/v1/${lg}/games/${id}.json?t=${Math.floor(Date.now() / 60000)}`, 60000);
+    const g = d.games[0], x = d.game_detail;
+    const inn = x.linescore.innings, n = Math.max(9, inn.length), T = x.linescore.totals;
+    const cell = (i, side) => { const v = inn[i]?.[side]; return v == null ? '' : v < 0 ? 'x' : v; };
+    const ls = `<div class="tbl-wrap card"><table class="ls"><thead><tr><th>Team</th>${Array.from({ length: n }, (_, i) => `<th>${i + 1}</th>`).join('')}<th>R</th><th>H</th><th>E</th></tr></thead><tbody>
+      ${['away', 'home'].map(s => `<tr><td>${esc(g[s].code)}</td>${Array.from({ length: n }, (_, i) => `<td>${cell(i, s)}</td>`).join('')}<td><b>${T[s].r < 0 ? '' : T[s].r}</b></td><td>${T[s].h < 0 ? '' : T[s].h}</td><td>${T[s].e < 0 ? '' : T[s].e}</td></tr>`).join('')}</tbody></table></div>`;
+    const imp = p => p.is_import ? ' <span class="pill pre" style="font-size:10px;padding:1px 6px">Import</span>' : '';
+    const bat = s => x.lineups[s].length ? `<div class="tbl-wrap card"><table><thead><tr><th>${esc(g[s].name)}</th><th>AB</th><th>R</th><th>H</th><th>RBI</th><th>AVG</th></tr></thead><tbody>${x.lineups[s].map(p => `<tr><td>${esc(p.name)} <span class="muted small">${esc(p.pos)}</span>${imp(p)}</td><td>${p.ab}</td><td>${p.r < 0 ? '–' : p.r}</td><td>${p.h}</td><td>${p.rbi < 0 ? '–' : p.rbi}</td><td>${esc(p.avg)}</td></tr>`).join('')}</tbody></table></div>` : '';
+    const pit = s => x.pitchers[s].length ? `<div class="tbl-wrap card" style="margin-top:8px"><table><thead><tr><th>Pitcher</th><th>IP</th><th>H</th><th>ER</th><th>BB</th><th>K</th><th>ERA</th></tr></thead><tbody>${x.pitchers[s].map(p => `<tr><td>${esc(p.name)}${p.decision ? ` <b class="small">(${esc(p.decision)})</b>` : ''}${imp(p)}</td><td>${esc(p.ip)}</td><td>${p.h}</td><td>${p.er}</td><td>${p.bb}</td><td>${p.so}</td><td>${esc(p.era)}</td></tr>`).join('')}</tbody></table></div>` : '';
+    const plays = x.scoring_plays.length ? `<div class="card" style="padding:12px 14px">${x.scoring_plays.map(p => `<div class="small" style="padding:4px 0"><b>${esc(p.inning)}</b> · ${p.away_score}-${p.home_score} · ${esc(p.summary)}</div>`).join('')}</div>` : '';
+    const w = g.official_stream_url ? `<div class="sheet-watch"><a class="watch" href="${esc(g.official_stream_url)}" target="_blank" rel="noopener"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 5v14l11-7z"/></svg>Watch · ${lg === 'kbo' ? 'SOOP KBO' : 'Pacific League TV'}</a></div>` : '';
+    openSheet(`<p class="eyebrow">${FEED_LG[lg]} · ${esc(g.inning_display)}</p><h2 id="sheet-title" style="margin:6px 0 14px">${esc(g.away.name)} at ${esc(g.home.name)}</h2>${w}${ls}
+      ${plays ? `<div class="section"><h3 style="margin-bottom:8px">Scoring plays</h3>${plays}</div>` : ''}
+      ${bat('away') || bat('home') ? `<div class="section"><h3 style="margin-bottom:8px">Box score</h3>${bat('away')}${pit('away')}<div style="height:12px"></div>${bat('home')}${pit('home')}</div>` : '<p class="muted small">The box score appears once the game starts.</p>'}
+      <p class="note">Source: ${lg === 'kbo' ? 'koreabaseball.com' : 'npb.jp'}. Import players are flagged.</p>`);
+  } catch { openSheet('<h2 id="sheet-title">Game details unavailable</h2><p class="muted">Try again in a minute.</p>'); }
+}
+
 /* ---------- sheet ---------- */
 const sheet = document.getElementById('sheet');
 let lastFocus;
@@ -334,6 +383,8 @@ document.addEventListener('keydown', e => { if (e.key === 'Escape' && !sheet.hid
 document.addEventListener('click', e => {
   const g = e.target.closest('[data-game]');
   if (g) { openGame(g.dataset.game); return; }
+  const fg = e.target.closest('[data-feed]');
+  if (fg) { openFeedGame(fg.dataset.feed); return; }
   const tr = e.target.closest('[data-href]');
   if (tr) { if (!sheet.hidden) closeSheet(); location.hash = tr.dataset.href; }
 });
@@ -410,8 +461,9 @@ async function viewScores(params) {
   $main.innerHTML = `<p class="eyebrow">Scoreboard</p><h1 style="margin-top:6px">Scores</h1>
     <div class="datebar"><button aria-label="Previous day" data-d="-1">‹</button><input type="date" value="${date}" aria-label="Date"><button aria-label="Next day" data-d="1">›</button><button class="today">Today</button></div>
     <div class="chips" id="lg-chips"></div><div id="games"><div class="games">${'<div class="skel" style="height:130px"></div>'.repeat(6)}</div></div>
-    <div class="section"><h2 style="margin-bottom:10px">LMB · NPB · KBO</h2><div class="offseason">${OPENERS.map(o => `<div class="card os">${teamLogo(o.league + ':' + MY[o.league])}<div><b style="font:600 15px var(--fb)">${esc(LEAGUE_NAME[o.league])}</b><div class="small muted">Offseason · ${o.date ? 'opens ' + new Date(o.date + 'T12:00:00').toLocaleDateString(undefined, { month: 'long', day: 'numeric', year: 'numeric' }) : 'opening date TBA'}</div></div></div>`).join('')}</div>
-    <p class="note">Scores cover Mexico’s winter league (LMP) now and the LMB once the 2027 season starts. NPB and KBO are in their offseason.</p></div>`;
+    <div class="section"><h2 style="margin-bottom:10px">KBO · NPB today</h2><div id="asia"><div class="skel" style="height:90px"></div></div>
+    <p class="note">Korea and Japan scores come from the app’s data feed (koreabaseball.com, npb.jp), refreshed about every 15 minutes. Mexico scores above are live.</p></div>`;
+  drawAsia();
   const go = d => { location.hash = '#/scores?date=' + d; };
   $main.querySelectorAll('[data-d]').forEach(b => b.onclick = () => { const d = new Date(date + 'T12:00:00'); d.setDate(d.getDate() + Number(b.dataset.d)); go(localISO(d)); });
   $main.querySelector('.today').onclick = () => go(localISO(new Date()));
