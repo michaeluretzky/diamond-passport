@@ -34,7 +34,7 @@ jobs:
             data/kbo_names.json
           key: dp-data-${{ github.run_id }}
           restore-keys: dp-data-
-      - run: pip install requests pandas lxml html5lib googlenewsdecoder
+      - run: pip install -r requirements.txt
       - name: Build news, stats and rosters
         run: python scripts/build_data.py
         continue-on-error: true
