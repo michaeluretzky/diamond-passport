@@ -1,13 +1,16 @@
 #!/usr/bin/env python3
-"""Diamond Passport data engine: LMB, KBO and NPB feeds in the app's fixed JSON schema.
+"""Diamond Passport data engine: Mexican, Caribbean, Korean and Japanese feeds in the app's fixed JSON schema.
 
-Writes, for each league L in lmb, kbo, npb:
+Leagues: lmb (Liga Mexicana), lmp (Mexican Pacific), lidom (Dominican), lbprc (Puerto Rico),
+caribe (Serie del Caribe), kbo, npb.
+
+Writes, for each league L:
   api/v1/L/scoreboard.json         games + standings, game_detail = null
   api/v1/L/games/<game_id>.json    one game summary + full game_detail
   api/v1/index.json                list of feeds and when they were built
 
 Sources (official only):
-  LMB  MLB Stats API (sportId 23, the LMB's official stats provider)
+  LMB, LMP, LIDOM, LBPRC, Serie del Caribe  MLB Stats API (official stats provider for these leagues)
   KBO  koreabaseball.com (scores, box scores) + eng.koreabaseball.com (standings, English names)
   NPB  npb.jp English pages (scores, box scores, standings, rosters)
 
@@ -29,8 +32,11 @@ ERR = []
 # Verified, authorized broadcasters. jonron.tv now redirects to lmb.tv (LMB's official OTT).
 # KBO: SOOP holds international rights through the 2026 season (KBO announcement, June 2024).
 # NPB: Pacific League TV streams every game hosted by a Pacific League club.
+# LIDOM, LMP and Serie del Caribe: MLB.TV, linked per game only when the game's broadcast list includes MLB.TV.
+# LBPRC: ViX holds the US streaming rights 2026-27 through 2028-29 (TelevisaUnivision, Oct 21, 2026).
 STREAMS = {
     "LMB": "https://www.lmb.tv/",
+    "LBPRC": "https://www.vix.com/",
     "KBO": {2026: "https://kbo.sooplive.com/"},
     "NPB_PACIFIC": "https://pacificleague.com/en/ptv",
 }
@@ -164,10 +170,56 @@ def empty_totals():
 
 
 # ============================================================ LMB (MLB Stats API, sportId 23)
-def lmb(day):
+# MLB Stats API leagues. home: country used for import flags (None = use the team's country name).
+STATS_LEAGUES = {
+    "lmb":   {"code": "LMB", "sport": 23, "league": 125, "tz": "America/Mexico_City", "home": "Mexico",
+              "groups": {222: "Zona Norte", 223: "Zona Sur"}, "stream": "LMB"},
+    "lmp":   {"code": "LMP", "sport": 17, "league": 132, "tz": "America/Mazatlan", "home": "Mexico", "groups": {}, "stream": "MLBTV"},
+    "lidom": {"code": "LIDOM", "sport": 17, "league": 131, "tz": "America/Santo_Domingo", "home": "Dominican Republic", "groups": {}, "stream": "MLBTV"},
+    "lbprc": {"code": "LBPRC", "sport": 17, "league": 133, "tz": "America/Puerto_Rico", "home": "Puerto Rico", "groups": {}, "stream": "LBPRC"},
+    "caribe": {"code": "CARIBE", "sport": 17, "league": 162, "tz": "America/Hermosillo", "home": None, "groups": {}, "stream": "MLBTV"},
+}
+COUNTRIES = ["Dominican Republic", "Puerto Rico", "Venezuela", "Mexico", "Panama", "Cuba", "Colombia", "Nicaragua", "Japan", "Curacao", "Aruba"]
+_LEAGUE_INFO = {}
+
+
+def league_dates(lid):
+    if lid not in _LEAGUE_INFO:
+        try:
+            _LEAGUE_INFO[lid] = get(f"{S}/leagues/{lid}").json()["leagues"][0].get("seasonDateInfo", {})
+        except Exception:
+            _LEAGUE_INFO[lid] = {}
+    return _LEAGUE_INFO[lid]
+
+
+def stats_phase(types, day, cfg):
+    if types:
+        return phase_from_types(types, day, cfg["code"]) if cfg["code"] in WINDOWS else (
+            "Postseason" if types & {"F", "D", "L", "W", "C", "P"} else "Regular" if "R" in types else "Preseason")
+    d = league_dates(cfg["league"]); x = day.isoformat()
+    rs, re_, ps, pe = (d.get(k, "") for k in ("regularSeasonStartDate", "regularSeasonEndDate", "postSeasonStartDate", "postSeasonEndDate"))
+    if rs and rs <= x <= (re_ or rs):
+        return "Regular"
+    if ps and ps <= x <= (pe or ps):
+        return "Postseason"
+    if re_ and pe and re_ < x < ps:
+        return "Postseason"
+    if rs and x < rs and (dt.date.fromisoformat(rs) - day).days <= 30:
+        return "Preseason"
+    return "Offseason" if cfg["code"] not in WINDOWS else season_window(day, cfg["code"])
+
+
+def country_of(team_name):
+    return next((c for c in COUNTRIES if c.lower() in str(team_name).lower()), None)
+
+
+def stats_league(day, key):
+    cfg = STATS_LEAGUES[key]
     season = day.year
-    sched = get(f"{S}/schedule?sportId=23&date={day.isoformat()}&hydrate=linescore,team,probablePitcher,decisions").json()
-    raw = [g for d in sched.get("dates", []) for g in d["games"]]
+    sched = get(f"{S}/schedule?sportId={cfg['sport']}&leagueId={cfg['league']}&date={day.isoformat()}"
+                f"&hydrate=linescore,team,probablePitcher,decisions,broadcasts(all)").json()
+    raw = [g for d in sched.get("dates", []) for g in d["games"]
+           if (g["teams"]["home"]["team"].get("league") or {}).get("id") == cfg["league"]]
     era_cache = {}
 
     def sp(p):
@@ -176,12 +228,17 @@ def lmb(day):
         pid = p["id"]
         if pid not in era_cache:
             try:
-                st = get(f"{S}/people/{pid}/stats?stats=season&group=pitching&sportId=23&season={season}").json()
-                sp_ = st["stats"][0]["splits"]
-                era_cache[pid] = sp_[0]["stat"].get("era", "--") if sp_ else "--"
+                st = get(f"{S}/people/{pid}/stats?stats=season&group=pitching&sportId={cfg['sport']}&season={season}").json()
+                sp_ = [x for x in st["stats"][0]["splits"] if (x.get("league") or {}).get("id") in (cfg["league"], None)]
+                era_cache[pid] = sp_[-1]["stat"].get("era", "--") if sp_ else "--"
             except Exception:
                 era_cache[pid] = "--"
         return p.get("fullName", "TBD"), era_cache[pid]
+
+    def stream(g):
+        if cfg["stream"] == "MLBTV":
+            return f"https://www.mlb.com/tv/g{g['gamePk']}" if any("MLB.TV" in (b.get("name") or "") for b in g.get("broadcasts", [])) else None
+        return STREAMS[cfg["stream"]]
 
     games, details = [], {}
     types = set()
@@ -200,7 +257,7 @@ def lmb(day):
         elif status == "postponed":
             idisp = "Postponed"
         else:
-            idisp = dt.datetime.fromisoformat(g["gameDate"].replace("Z", "+00:00")).astimezone(ZoneInfo("America/Mexico_City")).strftime("%H:%M")
+            idisp = dt.datetime.fromisoformat(g["gameDate"].replace("Z", "+00:00")).astimezone(ZoneInfo(cfg["tz"])).strftime("%H:%M")
         def side(k):
             t = g["teams"][k]; tm = t["team"]
             lt = (ls.get("teams") or {}).get(k, {})
@@ -213,32 +270,53 @@ def lmb(day):
         off = ls.get("offense") or {}
         bases = [bool(off.get("first")), bool(off.get("second")), bool(off.get("third"))] if status == "live" else [False, False, False]
         games.append(game_obj(g["gamePk"], status, g["gameDate"].replace(".000", ""), idisp, away, home, st, summ,
-                              STREAMS["LMB"], iint(ls.get("outs"), -1) if status == "live" else -1, bases))
-        details[str(g["gamePk"])] = lmb_detail(g["gamePk"], status)
+                              stream(g), iint(ls.get("outs"), -1) if status == "live" else -1, bases))
+        homes = {"away": cfg["home"] or country_of(away["name"]), "home": cfg["home"] or country_of(home["name"])}
+        try:
+            details[str(g["gamePk"])] = lmb_detail(g["gamePk"], status, homes)
+            for k in ("away", "home"):
+                pl = details[str(g["gamePk"])]["pitchers"][k]
+                if games[-1][k]["starter_name"] == "TBD" and pl:
+                    games[-1][k]["starter_name"], games[-1][k]["starter_era"] = pl[0]["name"], pl[0]["era"]
+        except Exception as e:
+            ERR.append(f"{key} detail {g['gamePk']}: {e}")
+            details[str(g["gamePk"])] = lmb_detail(g["gamePk"], "scheduled", homes)
 
-    # standings (LMB has no ties; t is always 0)
-    st = get(f"{S}/standings?leagueId=125&season={season}&standingsTypes=regularSeason&hydrate=team").json()
     standings = []
-    for rec in st.get("records", []):
-        grp = {222: "Zona Norte", 223: "Zona Sur"}.get(rec.get("division", {}).get("id"), "LMB")
-        for t in rec["teamRecords"]:
-            standings.append({"group": grp, "rank": iint(t.get("divisionRank"), -1),
-                              "code": t["team"].get("abbreviation", "TBD"), "w": t["wins"], "l": t["losses"],
-                              "t": iint(t.get("ties"), 0), "pct": t.get("winningPercentage", ".000"),
-                              "gb": "-" if t.get("gamesBack") in ("-", "0", "0.0") else t.get("gamesBack", "-")})
-    phase = phase_from_types(types, day, "LMB")
+    try:
+        stj = get(f"{S}/standings?leagueId={cfg['league']}&season={season}&standingsTypes=regularSeason&hydrate=team").json()
+        recs = stj.get("records", [])
+        if not recs and cfg["sport"] == 17:   # winter seasons are labeled by their start year
+            stj = get(f"{S}/standings?leagueId={cfg['league']}&season={season - 1}&standingsTypes=regularSeason&hydrate=team").json()
+            recs = stj.get("records", [])
+        for rec in recs:
+            grp = cfg["groups"].get((rec.get("division") or {}).get("id"), cfg["code"])
+            rows = sorted(rec["teamRecords"], key=lambda t: -(t["wins"] / max(1, t["wins"] + t["losses"])))
+            top = rows[0] if rows else None
+            for i, t in enumerate(rows):
+                gb = ((top["wins"] - t["wins"]) + (t["losses"] - top["losses"])) / 2
+                standings.append({"group": grp, "rank": i + 1,
+                                  "code": t["team"].get("abbreviation", "TBD"), "w": t["wins"], "l": t["losses"],
+                                  "t": iint(t.get("ties"), 0), "pct": t.get("winningPercentage", ".000"),
+                                  "gb": "-" if gb <= 0 else f"{gb:.1f}".rstrip("0").rstrip(".")})
+    except Exception as e:
+        ERR.append(f"{key} standings: {e}")
+    phase = stats_phase(types - {"E", "A"}, day, cfg)   # exhibitions/All-Star games don't change the phase
+    if key == "caribe" and phase == "Offseason":
+        standings = []   # last year's series; the new one has not started
     return games, standings, details, phase
 
 
-def lmb_detail(pk, status):
+def lmb_detail(pk, status, homes=None):
+    homes = homes or {"away": "Mexico", "home": "Mexico"}
     if status in ("scheduled", "postponed"):
         return detail_obj(pk, [], empty_totals(), {"away": [], "home": []}, {"away": [], "home": []}, [])
     f = get(f"https://statsapi.mlb.com/api/v1.1/game/{pk}/feed/live").json()
     gd, ld = f["gameData"], f["liveData"]
     people = gd.get("players", {})
-    def imp(pid):
+    def imp(pid, side):
         c = (people.get(f"ID{pid}") or {}).get("birthCountry")
-        return bool(c) and c != "Mexico"
+        return bool(c) and bool(homes.get(side)) and c != homes[side]
     ls = ld.get("linescore", {})
     innings = [{"inning": i["num"], "away": iint(i.get("away", {}).get("runs"), 0), "home": iint(i.get("home", {}).get("runs"), -1)}
                for i in ls.get("innings", [])]
@@ -259,7 +337,7 @@ def lmb_detail(pk, status):
             per = people.get(f"ID{pid}") or {}
             rows.append({"order": bo // 100 if bo > 0 else -1, "name": p.get("person", {}).get("fullName", "TBD"),
                          "pos": (p.get("position") or {}).get("abbreviation", "TBD"),
-                         "bats": (per.get("batSide") or {}).get("code", "TBD"), "is_import": imp(pid),
+                         "bats": (per.get("batSide") or {}).get("code", "TBD"), "is_import": imp(pid, k),
                          "ab": iint(b.get("atBats"), 0), "r": iint(b.get("runs"), 0), "h": iint(b.get("hits"), 0),
                          "rbi": iint(b.get("rbi"), 0), "avg": (p.get("seasonStats") or {}).get("batting", {}).get("avg", ".000")})
         lineups[k] = rows
@@ -272,7 +350,7 @@ def lmb_detail(pk, status):
             d = ("W" if dec.get("winner", {}).get("id") == pid else "L" if dec.get("loser", {}).get("id") == pid
                  else "S" if dec.get("save", {}).get("id") == pid else "")
             prow.append({"name": p.get("person", {}).get("fullName", "TBD"), "throws_hand": (per.get("pitchHand") or {}).get("code", "TBD"),
-                         "is_import": imp(pid), "ip": s.get("inningsPitched", "0.0"), "h": iint(s.get("hits"), 0),
+                         "is_import": imp(pid, k), "ip": s.get("inningsPitched", "0.0"), "h": iint(s.get("hits"), 0),
                          "er": iint(s.get("earnedRuns"), 0), "bb": iint(s.get("baseOnBalls"), 0), "so": iint(s.get("strikeOuts"), 0),
                          "era": (p.get("seasonStats") or {}).get("pitching", {}).get("era", "--"), "decision": d})
         pitchers[k] = prow
@@ -782,10 +860,11 @@ def write(path, obj):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--date", help="YYYY-MM-DD (default: league-local today)")
-    ap.add_argument("--leagues", default="lmb,kbo,npb")
+    ap.add_argument("--leagues", default="lmb,lmp,lidom,lbprc,caribe,kbo,npb")
     a = ap.parse_args()
-    tz = {"lmb": "America/Mexico_City", "kbo": "Asia/Seoul", "npb": "Asia/Tokyo"}
-    fn = {"lmb": lmb, "kbo": kbo, "npb": npb}
+    tz = {**{k: v["tz"] for k, v in STATS_LEAGUES.items()}, "kbo": "Asia/Seoul", "npb": "Asia/Tokyo"}
+    fn = {**{k: (lambda d, k=k: stats_league(d, k)) for k in STATS_LEAGUES}, "kbo": kbo, "npb": npb}
+    code = {**{k: v["code"] for k, v in STATS_LEAGUES.items()}, "kbo": "KBO", "npb": "NPB"}
     index = {"schema_version": "1.0", "generated_at_utc": utc_iso(NOW), "feeds": []}
     for lg in a.leagues.split(","):
         day = dt.date.fromisoformat(a.date) if a.date else NOW.astimezone(ZoneInfo(tz[lg])).date()
@@ -795,18 +874,18 @@ def main():
             ERR.append(f"{lg}: {e}")
             prev = os.path.join(OUT, lg, "scoreboard.json")
             if os.path.exists(prev):
-                index["feeds"].append({"league": lg.upper(), "scoreboard": f"api/v1/{lg}/scoreboard.json", "stale": True})
+                index["feeds"].append({"league": code[lg], "scoreboard": f"api/v1/{lg}/scoreboard.json", "stale": True})
                 continue
-            games, standings, details, phase = [], [], {}, season_window(day, lg.upper())
+            games, standings, details, phase = [], [], {}, (season_window(day, code[lg]) if code[lg] in WINDOWS else "Offseason")
         live = any(g["status"] == "live" for g in games)
         ttl = 30 if live else 300 if any(g["status"] == "scheduled" for g in games) else 900
-        board = {"schema_version": "1.0", "league": lg.upper(), "season_phase": phase, "ttl_seconds": ttl,
+        board = {"schema_version": "1.0", "league": code[lg], "season_phase": phase, "ttl_seconds": ttl,
                  "games": games, "standings": standings, "game_detail": None}
         write(os.path.join(OUT, lg, "scoreboard.json"), board)
         for g in games:
             write(os.path.join(OUT, lg, "games", f"{g['id']}.json"),
                   {**board, "games": [g], "standings": [], "game_detail": details.get(g["id"])})
-        index["feeds"].append({"league": lg.upper(), "date": day.isoformat(), "season_phase": phase, "games": len(games),
+        index["feeds"].append({"league": code[lg], "date": day.isoformat(), "season_phase": phase, "games": len(games),
                                "scoreboard": f"api/v1/{lg}/scoreboard.json", "game_detail": f"api/v1/{lg}/games/{{id}}.json"})
         print(f"{lg}: {day} {phase} games={len(games)} standings={len(standings)}")
     index["errors"] = ERR

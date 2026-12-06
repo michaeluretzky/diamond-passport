@@ -1,34 +1,49 @@
 # Diamond Passport
 
-One home for the **Sultanes de Monterrey**, **ORIX Buffaloes** and **Samsung Lions**, plus LMB, NPB, KBO and live winter-league baseball.
+A sports-style iPhone web app for Latin American and Asian pro baseball. Pick your favorite teams and the app takes on your team's colors. Each league has its own tab, so team names never mix.
+
+## Leagues
+| Tab | League | Season |
+|---|---|---|
+| LMB | Liga Mexicana de Béisbol | Summer |
+| NPB | Nippon Professional Baseball | Spring to fall |
+| KBO | KBO League | Spring to fall |
+| LMP | Liga Mexicana del Pacífico | Winter |
+| LIDOM | Liga de Béisbol Profesional de la República Dominicana | Winter |
+| LBPRC | Liga de Béisbol Profesional Roberto Clemente (Puerto Rico) | Winter |
+| CARIBE | Serie del Caribe | February |
 
 ## What's inside
-- **Home** – club cards, live winter-ball scores, Opening Day countdowns, top stories, Sultanes players in winter ball
-- **Scores** – live scoreboard and box scores for the LMP and other winter leagues (LMB games appear in-season)
-- **News** – Sultanes, Buffaloes, Lions, LMB, NPB, KBO and winter-ball headlines
-- **Standings** – LMB (Norte/Sur), NPB (Pacific/Central), KBO, LMP live
-- **Players** – search 2,300+ players, league leaders, player pages (LMB pages include full career history)
-- **Team hubs** – roster, sortable stats, schedule, news for every LMB, NPB and KBO club
+- **My Teams**: pick clubs from any league. Each favorite gets a card with its record, last and next game, and its latest story. Today's games for your teams are shown at the top.
+- **Scores**: a scoreboard for each league with a date strip, live bases and outs, and a full game sheet (line score, scoring plays, box score).
+- **Watch**: the official stream service for each league, plus a per-game Watch button when a game is listed on MLB.TV.
+- **Leagues**: standings, teams, leaders, players and news for each league.
+- **News**: headlines for your teams and for each league, linked to the publisher's article.
+- **Team pages**: games, roster, sortable stats and news, in the team's colors.
+- **Player pages**: bio and stats. LMB and winter-league players include career history across the leagues the app covers.
 
 ## Data
 | Source | Used for | Refresh |
 |---|---|---|
-| MLB Stats API | LMB and winter-league scores, box scores, player careers | Live in the app |
-| NPB.jp (English) | NPB standings, rosters, stats | `scripts/build_data.py` |
-| eng.koreabaseball.com | KBO standings and stats | `scripts/build_data.py` |
-| Google News RSS | Headlines | Live for the three clubs, snapshot for leagues |
+| MLB Stats API | LMB, LMP, LIDOM, LBPRC and Serie del Caribe scores, rosters, stats, leaders | Live in the app |
+| NPB.jp | NPB standings, rosters, stats, scoreboard | Every 15 minutes |
+| eng.koreabaseball.com | KBO standings, stats, scoreboard | Every 15 minutes |
+| Google News RSS (Wikipedia and social sites removed) | Headlines | Every 15 minutes |
 
-The GitHub Action in `.github/workflows/refresh-data.yml` rebuilds `data/snapshot.js` every 6 hours.
+`scripts/build_teams.py` builds the team catalog (`data/teams.js`) with brand colors and self-hosted logos in `logos/`.
+`scripts/build_data.py` builds `data/snapshot.js`. `scripts/build_feeds.py` writes the JSON feeds in `api/v1/` (schema 1.0).
+The GitHub Action in `.github/workflows/refresh-data.yml` runs every 15 minutes and deploys to GitHub Pages.
 
 ## Run locally
 ```bash
-pip install requests pandas lxml
+pip install -r requirements.txt
 python scripts/build_data.py
+python scripts/build_feeds.py
 python -m http.server 8000
 ```
 
 ## iPhone app
-Diamond Passport is an installable web app. On iPhone, open the app link in Safari, tap Share, then Add to Home Screen. It opens full screen with its own icon and works offline from the last saved data.
+Open the app link in Safari, tap Share, then Add to Home Screen. It opens full screen with its own icon and works offline from the last saved data.
 
 ## Scope
-Mexican (LMB, LMP), Japanese (NPB) and Korean (KBO) baseball only. Watch links: LMP games on MLB.TV (per-game broadcast listing), LMB TV, Pacific League TV, and SOOP KBO Global.
+No MLB data. Watch links: LMP and LIDOM games on MLB.TV (per game, when listed), LBPRC on ViX, LMB TV, Pacific League TV and SOOP for the KBO.

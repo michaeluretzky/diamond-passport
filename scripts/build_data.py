@@ -206,16 +206,49 @@ FEEDS = {
  "npb": [("NPB baseball", "en-US", "US", "US:en")],
  "kbo": [("KBO baseball", "en-US", "US", "US:en")],
  "winter": [("Liga Mexicana del Pacifico beisbol", "es-419", "MX", "MX:es-419")],
+ "lidom": [("LIDOM beisbol dominicano", "es-419", "US", "US:es-419"), ("Dominican Winter League LIDOM", "en-US", "US", "US:en")],
+ "lbprc": [("LBPRC beisbol invernal Puerto Rico", "es-419", "US", "US:es-419"), ("Puerto Rico winter league LBPRC", "en-US", "US", "US:en")],
+ "caribe": [("Serie del Caribe 2027 Hermosillo", "es-419", "MX", "MX:es-419"), ("Caribbean Series 2027 baseball", "en-US", "US", "US:en")],
 }
 def gnews_url(q, hl, gl, ceid):
     from urllib.parse import quote_plus
     return f"https://news.google.com/rss/search?q={quote_plus(q)}+when:30d&hl={hl}&gl={gl}&ceid={ceid}"
+
+SOCIAL = r"wikipedia|facebook|instagram|twitter|tiktok|youtube|reddit|threads\.net|^x$|//x\.com"
+def bing_items(q, hl, gl):
+    # Bing News RSS carries the publisher URL inside each link, so no decoding is needed.
+    from urllib.parse import quote_plus, urlparse, parse_qs
+    import html as _h
+    mkt = {"es": "es-MX" if gl == "MX" else "es-US", "en": "en-US"}.get(hl[:2], "en-US")
+    try:
+        r = get(f"https://www.bing.com/news/search?q={quote_plus(q)}&format=rss&mkt={mkt}&setlang={hl[:2]}")
+        root = ET.fromstring(r.content)
+    except Exception as e:
+        ERR.append(f"bing {q}: {e}"); return []
+    out, cutoff = [], dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=30)
+    for it in root.iter("item"):
+        link = parse_qs(urlparse(it.findtext("link") or "").query).get("url", [""])[0]
+        if not link.startswith("http"): continue
+        source = ""
+        for ch in it:
+            if ch.tag.lower().endswith("source"): source = _h.unescape(ch.text or "")
+        if not source: source = urlparse(link).netloc.replace("www.", "")
+        if re.search(SOCIAL, source + " " + link, re.I): continue
+        try:
+            d = dt.datetime.strptime(it.findtext("pubDate"), "%a, %d %b %Y %H:%M:%S %Z").replace(tzinfo=dt.timezone.utc)
+            if d < cutoff: continue
+            ts = d.isoformat()
+        except Exception:
+            ts = None
+        out.append({"title": _h.unescape(it.findtext("title") or ""), "link": link, "source": source, "date": ts, "lang": hl[:2]})
+    return out
 
 def news():
     out = {}
     for key, feeds in FEEDS.items():
         items = []
         for q, hl, gl, ceid in feeds:
+            items += bing_items(q, hl, gl)
             try:
                 root = ET.fromstring(get(gnews_url(q, hl, gl, ceid)).content)
             except Exception as e:
@@ -225,6 +258,7 @@ def news():
                 src = it.find("source")
                 source = src.text if src is not None else ""
                 if source and title.endswith(" - " + source): title = title[: -len(source) - 3]
+                if re.search(SOCIAL, source or "", re.I): continue  # no Wikipedia/social
                 try:
                     ts = dt.datetime.strptime(it.findtext("pubDate"), "%a, %d %b %Y %H:%M:%S %Z").replace(tzinfo=dt.timezone.utc).isoformat()
                 except Exception:
@@ -235,7 +269,9 @@ def news():
             k = re.sub(r"\W+", "", i["title"].lower())[:60]
             if k in seen: continue
             seen.add(k); uniq.append(i)
-        out[key] = [i for i in (resolve(i) for i in uniq[:40]) if i][:30]
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(3) as ex:
+            out[key] = [i for i in ex.map(resolve, uniq[:40]) if i][:30]
     return out
 
 # Google News RSS links are redirect pages that often fail on iPhone.
@@ -248,19 +284,24 @@ try:
             if _i.get("gnews") and _i.get("link"): _PREV[_i["gnews"]] = _i["link"]
 except Exception:
     pass
+_T0 = time.time()
+DECODE_BUDGET = 300  # seconds; keeps each run well inside the 15-minute schedule
 def resolve(i):
     from googlenewsdecoder import gnewsdecoder
     g = i["link"]
+    if "news.google.com" not in g:
+        return i
     if g in _PREV:
         return {**i, "link": _PREV[g], "gnews": g}
-    for attempt in range(3):
+    for attempt in range(2):
+        if time.time() - _T0 > DECODE_BUDGET: return None  # left for the next run
         try:
             r = gnewsdecoder(g, interval=0.3)
             if r.get("success") and r.get("decoded_url", "").startswith("http"):
                 return {**i, "link": r["decoded_url"], "gnews": g}
         except Exception:
             pass
-        time.sleep(1.5 * (attempt + 1))
+        time.sleep(1.0)
     return None
 OUT["news"] = news()
 OUT["feeds"] = {k: [gnews_url(*f) for f in v] for k, v in FEEDS.items()}

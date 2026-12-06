@@ -63,7 +63,7 @@ jobs:
       - name: Stage site
         run: |
           mkdir -p _site
-          cp -r index.html app.css app.js sw.js manifest.webmanifest icons data api _site/
+          cp -r index.html app.css app.js sw.js manifest.webmanifest icons logos data api _site/
           touch _site/.nojekyll
       - uses: actions/upload-pages-artifact@v3
         with:
