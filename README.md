@@ -32,7 +32,14 @@ A sports-style iPhone web app for Latin American and Asian pro baseball. Pick yo
 
 `scripts/build_teams.py` builds the team catalog (`data/teams.js`) with brand colors and self-hosted logos in `logos/`.
 `scripts/build_data.py` builds `data/snapshot.js`. `scripts/build_feeds.py` writes the JSON feeds in `api/v1/` (schema 1.0).
-The GitHub Action in `.github/workflows/refresh-data.yml` runs every 15 minutes and deploys to GitHub Pages.
+The GitHub Action in `.github/workflows/refresh-data.yml` rebuilds the data and deploys to GitHub Pages every 15 minutes.
+
+### How the 15-minute refresh works
+GitHub's `schedule` cron is best-effort: it can be delayed or dropped when Actions is busy, and `*/15` was firing only every 5–9 hours. So the beat now comes from `.github/workflows/refresh-clock.yml`:
+- One clock run stays awake for about 5 h 45 min and starts the refresh with `workflow_dispatch` at :01, :16, :31 and :46 UTC.
+- After its last tick it starts the next clock run (a hand-off), so the chain keeps going. Dispatches made with the built-in `GITHUB_TOKEN` always create runs, so no personal token or outside service is needed, and Actions minutes are free for this public repo.
+- Backups: an hourly cron on the clock and a 2-hourly cron on the refresh. Every refresh run also has a "Keep the clock awake" step that restarts the clock if none is running. Duplicate clocks stop themselves.
+- To restart by hand: Actions → Refresh clock → Run workflow (or `gh workflow run refresh-clock.yml`).
 
 ## Run locally
 ```bash

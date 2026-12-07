@@ -1,0 +1,73 @@
+name: Refresh clock
+# GitHub's own cron is best-effort: under load it delays or drops scheduled runs,
+# so "*/15" really fired every 5-9 hours. This workflow is a free, dependable clock.
+#
+# One run stays awake for about 5 h 45 min. At :01, :16, :31 and :46 UTC it starts
+# "Refresh data and deploy" with workflow_dispatch. Just after its last tick it starts
+# its own next run, so the chain never stops. workflow_dispatch made with the built-in
+# GITHUB_TOKEN always creates a run, so no personal token or outside service is needed.
+#
+# If the chain breaks (outage, cancelled run), the hourly cron below or the watchdog
+# step in refresh-data.yml starts it again. A backup run exits at once when a clock is
+# already awake, and if two clocks ever overlap the newer one stops at its next tick.
+# Public repo, standard runner: Actions minutes are free.
+on:
+  schedule:
+    - cron: "23 * * * *"
+  workflow_dispatch:
+    inputs:
+      handoff:
+        description: "Set by the previous clock run (skip the duplicate check)"
+        type: boolean
+        default: false
+permissions:
+  actions: write
+  contents: read
+jobs:
+  tick:
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      SLOT_OFFSET: "60"     # seconds after each quarter hour (avoids the busy top of the hour)
+      LIFETIME: "20700"     # 5 h 45 min, under the 6 h job limit
+    steps:
+      - name: Tick every 15 minutes, then hand off to the next clock
+        run: |
+          set -u
+          dispatch() {  # $1 = workflow file; retry so one API hiccup does not skip a tick
+            for i in 1 2 3 4 5; do
+              gh workflow run "$1" --ref "${{ github.event.repository.default_branch }}" && return 0
+              sleep $((i * 10))
+            done
+            echo "::warning::Could not start $1"; return 1
+          }
+          me=${{ github.run_id }}
+          older_clock() {  # prints the id of an older clock run that is still awake
+            gh run list --workflow refresh-clock.yml --status in_progress --limit 20 \
+              --json databaseId --jq "[.[].databaseId | select(. < $me)] | first // empty"
+          }
+          if [ "${{ inputs.handoff }}" != "true" ]; then
+            other=$(gh run list --workflow refresh-clock.yml --limit 20 --json databaseId,status \
+              --jq "[.[] | select(.databaseId != $me and (.status == \"in_progress\" or .status == \"queued\"))][0].databaseId // empty")
+            if [ -n "$other" ]; then echo "Clock run $other is already awake; nothing to do."; exit 0; fi
+          fi
+          start=$(date +%s)
+          while :; do
+            now=$(date +%s)
+            next=$(( (now - SLOT_OFFSET) / 900 * 900 + 900 + SLOT_OFFSET ))
+            # Stop after the last tick that fits; the successor then has ~14 minutes to
+            # start before the next slot, so no tick is lost at the hand-off.
+            if [ $(( next - start )) -gt "$LIFETIME" ]; then break; fi
+            sleep $(( next - now ))
+            if [ -n "$(older_clock)" ]; then echo "An older clock is awake; stopping this one."; exit 0; fi
+            echo "Tick $(date -u +%H:%M:%S) UTC"
+            dispatch refresh-data.yml || true
+          done
+          echo "Handing off to the next clock run"
+          for i in 1 2 3 4 5; do
+            gh workflow run refresh-clock.yml --ref "${{ github.event.repository.default_branch }}" -f handoff=true && exit 0
+            sleep $((i * 10))
+          done
+          echo "::warning::Hand-off failed; the hourly cron or the refresh watchdog will restart the clock."
