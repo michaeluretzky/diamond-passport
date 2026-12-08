@@ -304,6 +304,98 @@ def resolve(i):
         time.sleep(1.0)
     return None
 OUT["news"] = news()
+
+# ---------------- In-app article view ----------------
+# For each story, read the publisher page once: lead photo, summary, the first few
+# paragraphs (a short preview, not the full text), and whether the publisher lets the page
+# load inside another site (X-Frame-Options / CSP frame-ancestors). The app shows the full
+# page inside its article screen when allowed, and the preview otherwise.
+_PREV_ART = {}
+try:
+    for _items in json.loads(_old[_old.index("{"):_old.rindex("}") + 1]).get("news", {}).values():
+        for _i in _items:
+            if "embed" in _i: _PREV_ART[_i["link"]] = {k: _i[k] for k in ("img", "sum", "ex", "embed") if k in _i}
+except Exception:
+    pass
+ART_KEYS = ("img", "sum", "ex", "embed")
+MOBILE_UA = {"User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1",
+             "Accept-Language": "en-US,en;q=0.8,es;q=0.6"}
+ART_BUDGET = 150  # seconds for new articles per run; the rest wait for the next run
+
+def frame_ok(url, headers):
+    if not url.startswith("https://"): return False  # http pages cannot load inside an https app
+    if headers.get("x-frame-options"): return False
+    for csp in [headers.get("content-security-policy", "")]:
+        m = re.search(r"frame-ancestors([^;]*)", csp, re.I)
+        if m and not re.search(r"(^|\s)(\*|https:|https://michaeluretzky\.github\.io)(\s|$)", m.group(1)): return False
+    return True
+
+def _txt(el):
+    return re.sub(r"\s+", " ", el.text_content() if el is not None else "").strip()
+
+def article_meta(url):
+    import lxml.html
+    from urllib.parse import urljoin
+    r = requests.get(url, headers=MOBILE_UA, timeout=12, allow_redirects=True)
+    out = {"embed": r.ok and frame_ok(r.url, {k.lower(): v for k, v in r.headers.items()})}
+    if not r.ok or "html" not in r.headers.get("content-type", "html"): return out
+    r.encoding = r.apparent_encoding if not r.encoding or r.encoding.lower() == "iso-8859-1" else r.encoding
+    doc = lxml.html.fromstring(r.text)
+    def meta(*names):
+        for n in names:
+            v = doc.xpath(f'//meta[@property="{n}" or @name="{n}"]/@content')
+            if v and v[0].strip(): return v[0].strip()
+        return None
+    img = meta("og:image", "og:image:url", "twitter:image", "twitter:image:src")
+    if img:
+        img = urljoin(r.url, img)
+        if img.startswith("https://"): out["img"] = img[:500]
+    desc = meta("og:description", "description", "twitter:description")
+    if desc: out["sum"] = _h_unescape(desc)[:400]
+    # Opening paragraphs from the story body (a preview only, capped at about 120 words).
+    for bad in doc.xpath("//script|//style|//nav|//header|//footer|//aside|//form|//figure|//noscript"):
+        bad.drop_tree()
+    root = (doc.xpath("//article") or doc.xpath('//*[@itemprop="articleBody"]') or doc.xpath("//main") or [doc])[0]
+    paras, words = [], 0
+    for p_ in root.iter("p"):
+        t = _txt(p_)
+        if len(t) < 70 or re.search(r"cookie|suscr[ií]b|subscribe|newsletter|derechos reservados|all rights reserved|©", t, re.I): continue
+        if out.get("sum") and t[:60] == out["sum"][:60]: continue
+        w = t.split()
+        if words + len(w) > 120:
+            if not paras: paras.append(" ".join(w[:120]) + "…")
+            break
+        paras.append(t); words += len(w)
+        if len(paras) == 3: break
+    if paras: out["ex"] = paras
+    return out
+
+def _h_unescape(x):
+    import html as _hh
+    return re.sub(r"\s+", " ", _hh.unescape(x)).strip()
+
+def add_article_meta(news_by_key):
+    from concurrent.futures import ThreadPoolExecutor
+    links = list(dict.fromkeys(i["link"] for v in news_by_key.values() for i in v if i.get("link")))
+    todo = [u for u in links if u not in _PREV_ART]
+    got, t0 = dict((u, _PREV_ART[u]) for u in links if u in _PREV_ART), time.time()
+    def one(u):
+        if time.time() - t0 > ART_BUDGET: return u, None
+        try: return u, article_meta(u)
+        except Exception: return u, {"embed": False}
+    with ThreadPoolExecutor(8) as ex:
+        for u, m in ex.map(one, todo):
+            if m is not None: got[u] = m
+    for v in news_by_key.values():
+        for i in v:
+            m = got.get(i["link"])
+            if m: i.update({k: m[k] for k in ART_KEYS if k in m})
+    print(f"article details: {len(todo)} new, {sum(1 for m in got.values() if m.get('embed'))}/{len(got)} open in full in the app")
+
+try:
+    add_article_meta(OUT["news"])
+except Exception as e:
+    ERR.append(f"article details: {e}")
 OUT["feeds"] = {k: [gnews_url(*f) for f in v] for k, v in FEEDS.items()}
 OUT["errors"] = ERR
 

@@ -110,6 +110,7 @@ const ICON = {
   star: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3l2.6 5.6 6.1.6-4.6 4.1 1.3 6L12 16.3 6.6 19.3l1.3-6L3.3 9.2l6.1-.6z"/></svg>',
   check: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg>',
   plus: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>',
+  ext: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M14 4h6v6M20 4l-9 9M18 14v5a1 1 0 01-1 1H5a1 1 0 01-1-1V7a1 1 0 011-1h5"/></svg>',
   cal: '<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3.5" y="5" width="17" height="15" rx="2"/><path d="M3.5 10h17M8 3v4M16 3v4"/></svg>',
 };
 
@@ -271,12 +272,59 @@ function teamNews(key) {
 function newsItem(i, tag) {
   const lg = ORDER.find(k => (LMETA[k].news || []).includes(i.key));
   const c = LG[lg] ? accentFor(TEAM[primaryIn(lg)] || TEAM['lmb:562']) : 'var(--accent)';
-  return `<a class="ni" href="${esc(i.link)}" target="_blank" rel="noopener" style="--c:${c}"><span class="bar"></span><span><div class="t">${esc(cleanTitle(i.title))}</div>
+  return `<a class="ni" href="#/article/${aid(i.link)}" style="--c:${c}"><span class="bar"></span><span><div class="t">${esc(cleanTitle(i.title))}</div>
     <div class="m">${tag ? `<span class="tag">${esc(tag)}</span>` : ''}<span>${esc(i.source)}</span><span>${ago(i.date)}</span>${i.lang === 'es' ? '<span class="es">ES</span>' : ''}</div></span></a>`;
+}
+/* ---------- in-app article screen ---------- */
+// Every story opens inside the app. When the publisher allows it (checked by the data
+// build), the full page loads in the article screen; otherwise the screen shows the photo,
+// summary and opening paragraphs, with a button for the rest of the story.
+const aid = link => { let h = 5381; const x = String(link || ''); for (let k = 0; k < x.length; k++) h = (h * 33 + x.charCodeAt(k)) >>> 0; return h.toString(36); };
+const isStandalone = () => navigator.standalone === true || matchMedia('(display-mode: standalone)').matches;
+// In a Home Screen web app, iOS opens other sites in an in-app Safari sheet (tap Done to come back).
+const openOutside = url => { if (isStandalone()) location.href = url; else window.open(url, '_blank', 'noopener'); };
+const hostOf = u => { try { return new URL(u).hostname.replace(/^(www|amp|m)\./, ''); } catch { return ''; } };
+function viewArticle(params, parts) {
+  const i = allNews().find(x => aid(x.link) === parts[0]);
+  const back = () => (history.length > 1 ? history.back() : (location.hash = '#/news'));
+  if (!i) {
+    $main.innerHTML = `<div class="art-bar"><button class="back" data-back>‹ Back</button></div><div class="card empty" style="margin:16px"><b>Story no longer listed</b>It has dropped out of the latest news. <a class="link" href="#/news">See all news</a></div>`;
+    $main.querySelector('[data-back]').onclick = back; return;
+  }
+  const lg = ORDER.find(k => (LMETA[k].news || []).includes(i.key));
+  const tag = lg && LG[lg] ? LG[lg].label : 'News';
+  const full = !!i.embed && params.v !== 'preview';
+  const head = `<div class="art-k">${esc(tag)}</div><h1 class="art-t" id="art-title">${esc(cleanTitle(i.title))}</h1>
+    <div class="art-m"><b>${esc(i.source || hostOf(i.link))}</b><span>${ago(i.date)}</span>${i.lang === 'es' ? '<span class="es">ES</span>' : ''}</div>`;
+  const bar = `<div class="art-bar"><button class="back" data-back>‹ Back</button>
+    <div class="art-src"><b>${esc(i.source || hostOf(i.link))}</b><span>${esc(hostOf(i.link))}</span></div>
+    <button class="art-open" data-open aria-label="Open the publisher's page">${ICON.ext}</button></div>`;
+  document.body.classList.toggle('art-full', full);
+  if (full) {
+    $main.innerHTML = `${bar}<div class="art-frame">
+      <iframe src="${esc(i.link)}" title="${esc(cleanTitle(i.title))}" sandbox="allow-scripts allow-same-origin allow-popups allow-popups-to-escape-sandbox allow-forms allow-presentation" allow="fullscreen; autoplay; encrypted-media; picture-in-picture" referrerpolicy="strict-origin-when-cross-origin"></iframe>
+      <div class="art-wait" aria-live="polite">${i.img ? `<img class="art-img" src="${esc(i.img)}" alt="" referrerpolicy="no-referrer" onerror="this.remove()">` : ''}<div class="art-pad">${head}<div class="art-spin" role="status"><span></span>Loading the full story…</div></div></div></div>`;
+    const f = $main.querySelector('iframe'), w = $main.querySelector('.art-wait');
+    const done = () => w && w.classList.add('gone');
+    f.addEventListener('load', done); setTimeout(done, 9000);
+  } else {
+    const ex = (i.ex || []).map(p => `<p>${esc(p)}</p>`).join('');
+    $main.innerHTML = `${bar}<article class="art-read">
+      ${i.img ? `<img class="art-img" src="${esc(i.img)}" alt="" referrerpolicy="no-referrer" onerror="this.remove()">` : ''}
+      <div class="art-pad">${head}
+        ${i.sum ? `<p class="art-dek">${esc(i.sum)}</p>` : ''}
+        ${ex ? `<div class="art-body">${ex}</div>` : ''}
+        ${!i.sum && !ex ? '<p class="art-dek muted">No preview is available for this story.</p>' : ''}
+        <button class="btn art-cta" data-open>Read the full story</button>
+        <p class="note art-note">${i.embed ? 'This is a short preview. ' : esc(i.source || 'This publisher') + ' doesn’t let its pages load inside other apps, so the rest of the story opens in a browser sheet. '}${isStandalone() ? 'Tap Done to come back.' : ''}</p>
+      </div></article>`;
+  }
+  $main.querySelector('[data-back]').onclick = back;
+  $main.querySelectorAll('[data-open]').forEach(b => { b.onclick = () => openOutside(i.link); });
 }
 const primaryIn = lg => P.favs.find(k => k.startsWith(lg + ':')) || (teamsOf(lg)[0]?.key);
 function newsLead(i, tag, color) {
-  return `<a class="news-lead" href="${esc(i.link)}" target="_blank" rel="noopener" style="--c:${color && lum(color) > .42 ? mix(color, '#000000', .55) : color}"><div class="k">${esc(tag)}</div><div class="t">${esc(cleanTitle(i.title))}</div><div class="m">${esc(i.source)} · ${ago(i.date)}</div></a>`;
+  return `<a class="news-lead" href="#/article/${aid(i.link)}" style="--c:${color && lum(color) > .42 ? mix(color, '#000000', .55) : color}"><div class="k">${esc(tag)}</div><div class="t">${esc(cleanTitle(i.title))}</div><div class="m">${esc(i.source)} · ${ago(i.date)}</div></a>`;
 }
 
 /* ---------- games: normalized cards ---------- */
@@ -897,7 +945,7 @@ function currentRoute() {
   const parts = path.split('/').filter(Boolean).map(decodeURIComponent);
   return { view: parts[0] || 'home', parts: parts.slice(1), params: Object.fromEntries(new URLSearchParams(qs || '')) };
 }
-const VIEWS = { home: viewHome, scores: viewScores, watch: viewWatch, league: viewLeague, news: viewNews, team: viewTeam, player: viewPlayer, settings: viewSettings, onboard: viewOnboard };
+const VIEWS = { article: viewArticle, home: viewHome, scores: viewScores, watch: viewWatch, league: viewLeague, news: viewNews, team: viewTeam, player: viewPlayer, settings: viewSettings, onboard: viewOnboard };
 /* ---------- live updates: refresh game cards and the open game in place ---------- */
 async function liveTick() {
   if (document.hidden) return;
@@ -942,7 +990,9 @@ function route() {
   if (!P.done && r.view !== 'onboard') { location.replace('#/onboard'); return; }
   if (r.view !== 'onboard') document.body.classList.remove('onboarding');
   const fn = VIEWS[r.view] || viewHome;
-  document.querySelectorAll('[data-tab]').forEach(a => { const on = a.dataset.tab === r.view; a.classList.toggle('on', on); on ? a.setAttribute('aria-current', 'page') : a.removeAttribute('aria-current'); });
+  document.body.classList.toggle('art-mode', r.view === 'article');
+  if (r.view !== 'article') document.body.classList.remove('art-full');
+  document.querySelectorAll('[data-tab]').forEach(a => { const on = a.dataset.tab === (r.view === 'article' ? 'news' : r.view); a.classList.toggle('on', on); on ? a.setAttribute('aria-current', 'page') : a.removeAttribute('aria-current'); });
   if (!sheet.hidden) closeSheet();
   clearTimeout(viewScores.t);
   if (!['team', 'player', 'onboard'].includes(r.view)) applyTheme(primary());

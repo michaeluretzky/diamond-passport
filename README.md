@@ -18,7 +18,7 @@ A sports-style iPhone web app for Latin American and Asian pro baseball. Pick yo
 - **Scores**: a scoreboard for each league with a date strip, live bases and outs, and a full game sheet (line score, scoring plays, box score).
 - **Watch**: the official stream service for each league, plus a per-game Watch button when a game is listed on MLB.TV.
 - **Leagues**: standings, teams, leaders, players and news for each league.
-- **News**: headlines for your teams and for each league, linked to the publisher's article.
+- **News**: headlines for your teams and for each league. Stories open inside the app: the full publisher page loads in the article screen when the publisher allows it; otherwise you get the photo, summary and opening paragraphs, plus a button that opens the rest in a browser sheet (tap Done to come back).
 - **Team pages**: games, roster, sortable stats and news, in the team's colors.
 - **Player pages**: bio and stats. LMB and winter-league players include career history across the leagues the app covers.
 
